@@ -1,0 +1,153 @@
+//! End-to-end download tests. They reach YouTube, so they are ignored by
+//! default; run them with:
+//!
+//!     cargo test --release -- --ignored --nocapture
+//!
+//! The first one is the project's first test: a YouTube Music song saved as
+//! M4A (original AAC stream) with tags and a square cover.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("downvid-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn downvid(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_downvid"))
+        .args(args)
+        .output()
+        .expect("run downvid");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// ffprobe's view of a file as `key=value` lines (empty without ffprobe).
+fn probe(path: &Path) -> String {
+    Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:format_tags:stream=codec_name,codec_type,width,height:stream_disposition=attached_pic",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+        .unwrap_or_default()
+}
+
+fn only_file(dir: &Path) -> PathBuf {
+    let files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "expected one file in {}: {files:?}",
+        dir.display()
+    );
+    files[0].clone()
+}
+
+#[test]
+#[ignore = "network: downloads from YouTube Music"]
+fn youtube_music_song_as_tagged_m4a() {
+    let dir = temp_dir("ytmusic");
+    let (ok, stdout, stderr) = downvid(&[
+        "--quiet",
+        "-o",
+        dir.to_str().unwrap(),
+        "https://music.youtube.com/watch?v=dyVCd0MkCcw",
+    ]);
+    assert!(ok, "downvid failed:\n{stderr}");
+
+    // Piped stdout carries the saved path, for scripts.
+    let file = only_file(&dir);
+    assert_eq!(stdout.trim(), file.to_str().unwrap());
+    // A music link defaults to audio only, named "Artist - Title".
+    assert_eq!(file.extension().unwrap(), "m4a");
+    let name = file.file_stem().unwrap().to_string_lossy().to_string();
+    assert!(name.contains(" - "), "name without artist: {name}");
+    assert!(std::fs::metadata(&file).unwrap().len() > 1_000_000);
+
+    let p = probe(&file);
+    if p.is_empty() {
+        eprintln!("ffprobe not found: skipping the stream and tag checks");
+        return;
+    }
+    assert!(p.contains("codec_name=aac"), "{p}"); // the original stream, copied
+    assert!(p.contains("attached_pic=1"), "no cover: {p}");
+    assert!(p.contains("tag:title="), "{p}");
+    assert!(p.contains("tag:artist="), "{p}");
+    let duration: f64 = p
+        .lines()
+        .find_map(|l| l.strip_prefix("duration="))
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0.0);
+    assert!((130.0..160.0).contains(&duration), "duration {duration}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "network: downloads from YouTube Music"]
+fn youtube_music_song_as_mp3() {
+    let dir = temp_dir("mp3");
+    let (ok, _, stderr) = downvid(&[
+        "--quiet",
+        "--audio-format",
+        "mp3",
+        "-o",
+        dir.to_str().unwrap(),
+        "https://music.youtube.com/watch?v=dyVCd0MkCcw",
+    ]);
+    assert!(ok, "downvid failed:\n{stderr}");
+    let file = only_file(&dir);
+    assert_eq!(file.extension().unwrap(), "mp3");
+    let p = probe(&file);
+    if !p.is_empty() {
+        assert!(p.contains("codec_name=mp3"), "{p}");
+        assert!(p.contains("attached_pic=1"), "{p}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "network: lists options from YouTube"]
+fn lists_video_options() {
+    let (ok, stdout, stderr) = downvid(&[
+        "--list",
+        "--video",
+        "https://music.youtube.com/watch?v=dyVCd0MkCcw",
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.lines().count() > 2, "{stdout}");
+    assert!(stdout.contains("p · "), "no resolutions in:\n{stdout}");
+}
+
+#[test]
+fn rejects_text_without_a_link() {
+    let (ok, _, stderr) = downvid(&["--no-update", "no link here"]);
+    assert!(!ok);
+    assert!(stderr.contains("no link found"), "{stderr}");
+}
+
+#[test]
+fn prints_help_and_version() {
+    let (ok, stdout, _) = downvid(&["--version"]);
+    assert!(ok);
+    assert!(stdout.starts_with("downvid "));
+    let (ok, stdout, _) = downvid(&["--help"]);
+    assert!(ok);
+    assert!(stdout.contains("--audio-format"));
+}

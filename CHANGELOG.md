@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-06
+
+### Added
+
+- First release of the command-line version of
+  [DownVid](https://github.com/reinanbr/downvid), written in Rust, for Linux
+  (x86_64 and aarch64, static binaries) and Windows (x86_64).
+- Downloads from YouTube, YouTube Music, TikTok, X/Twitter, Instagram,
+  Facebook, SoundCloud and the thousands of other sites yt-dlp supports;
+  plain web pages with MP4/HLS players through DownVid's own page scan
+  (tags, metadata, JSON-LD, URLs inside scripts, iframes one level deep).
+- Spotify, Deezer and Apple Music track links: the track's metadata is read
+  from the service and the same recording is found on YouTube Music (same
+  duration ±5 s; the closest artist wins among the versions found, checked
+  in parallel).
+- Video: one option per resolution, H.264 preferred up to 1080p, always
+  saved as MP4; separate video/audio streams merged with `ffmpeg -c copy`.
+  `--quality best|worst|<height>`, `--pick N` and `--list`.
+- Audio only (the default for music links): M4A with the original AAC
+  stream (no conversion), MP3 320 kbps or MP3 V0, with title, artist,
+  album, year, track number and a square cover found on iTunes/Deezer.
+- Parallel downloads: files split into chunks over up to 16 connections
+  (`--connections`, default 8), each chunk capped at the size the site
+  serves at full speed, retried and resumed from the exact byte; an
+  interrupted download continues when the same command runs again.
+- HLS downloads with parallel segments, AES-128 decryption, byte ranges and
+  fMP4 init sections; live streams and DRM are refused with a reason.
+- Managed tools: DownVid downloads its own yt-dlp and keeps it updated
+  (every 3 days, or `downvid update`), uses Deno/Node.js/Bun for YouTube's
+  JavaScript challenges or downloads QuickJS, and downloads a static ffmpeg
+  when none is installed. `downvid tools` shows what is in use.
+- Playlists (`--playlist`), several links per call, links read from a file
+  or standard input (`-i`), browser cookies for content that needs login
+  (`--cookies-from-browser`, `--cookies`).
+- Short error messages per platform (private, age-restricted, login
+  required, rate-limited, geo-blocked, DRM…).
+- CI: formatting, clippy and tests on Linux and Windows, a real download
+  test (the YouTube Music song that was the project's first test), and
+  release builds published to GitHub Releases with stable file names and
+  SHA-256 checksums.
+
+[Unreleased]: https://github.com/reinanbr/downvid_cli/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/reinanbr/downvid_cli/releases/tag/v0.1.0

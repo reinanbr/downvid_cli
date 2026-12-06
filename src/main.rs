@@ -1,0 +1,1011 @@
+//! DownVid CLI: downloads videos and music from public links.
+//!
+//! The pipeline mirrors the Android app: classify the link, extract with
+//! yt-dlp (or match a Spotify/Deezer/Apple Music track on YouTube Music, or
+//! scan a plain page), build the option list, then download with DownVid's
+//! own parallel downloader and let ffmpeg merge/convert.
+
+mod download;
+mod ffmpeg;
+mod hls;
+mod link;
+mod model;
+mod music;
+mod names;
+mod net;
+mod scan;
+mod tools;
+mod ytdlp;
+
+use std::fs;
+use std::io::{BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use indicatif::{ProgressBar, ProgressStyle};
+
+use crate::download::FileJob;
+use crate::ffmpeg::AudioSpec;
+use crate::link::{Platform, SharedLink};
+use crate::model::{AudioFormat, AudioQuality, DlOption, Kind, human_bytes, human_duration};
+use crate::music::Meta;
+use crate::tools::ToolOptions;
+use crate::ytdlp::{ExtractError, Info, YtDlp};
+
+/// The release version (set by CI from the tag), else Cargo's.
+const VERSION: &str = match option_env!("DV_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+const ABOUT: &str = "Downloads videos and music from public links: YouTube, YouTube Music, TikTok, \
+X/Twitter, Instagram, Facebook, SoundCloud, pages with MP4/HLS players, and Spotify/Deezer/Apple \
+Music tracks (matched to the same recording on YouTube Music).";
+
+const LONG_ABOUT: &str = "Downloads videos and music from public links: YouTube, YouTube Music, \
+TikTok, X/Twitter, Instagram, Facebook, SoundCloud, pages with MP4/HLS players, and \
+Spotify/Deezer/Apple Music tracks (matched to the same recording on YouTube Music).
+
+Videos are saved as MP4 in ~/Videos/DownVid; music links (YouTube Music, SoundCloud, Spotify, \
+Deezer, Apple Music) are saved as audio in ~/Music/DownVid, tagged with title, artist, album, year \
+and a square cover.
+
+Use DownVid only with content that is your own, public, or that you are authorized to download, \
+respecting each platform's terms of service and copyright.";
+
+const EXAMPLES: &str = "Examples:
+  downvid https://music.youtube.com/watch?v=dyVCd0MkCcw
+  downvid -q 720 https://www.youtube.com/watch?v=aqz-KE-bpKQ
+  downvid -a --audio-format mp3 https://youtu.be/aqz-KE-bpKQ
+  downvid -l https://x.com/user/status/123
+  downvid --playlist https://www.youtube.com/playlist?list=...";
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "downvid",
+    version = VERSION,
+    about = ABOUT,
+    long_about = LONG_ABOUT,
+    args_conflicts_with_subcommands = true,
+    after_help = EXAMPLES
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Cmd>,
+
+    /// Links to download (any text containing a link works).
+    #[arg(value_name = "URL")]
+    urls: Vec<String>,
+
+    /// Read links from a file, one per line ("-" reads standard input).
+    #[arg(short = 'i', long, value_name = "FILE")]
+    input: Option<PathBuf>,
+
+    /// Audio only (the default for music links).
+    #[arg(short, long, conflicts_with = "video")]
+    audio: bool,
+
+    /// Video, also for music links.
+    #[arg(long)]
+    video: bool,
+
+    /// Audio format (implies --audio).
+    #[arg(long, value_enum, value_name = "FORMAT", conflicts_with = "video")]
+    audio_format: Option<AudioChoice>,
+
+    /// Video quality: best, worst, or a maximum height such as 1080 or 720.
+    #[arg(short, long, default_value = "best", value_name = "QUALITY")]
+    quality: String,
+
+    /// Pick option N from the list shown by --list.
+    #[arg(short, long, value_name = "N")]
+    pick: Option<usize>,
+
+    /// List the available options and exit.
+    #[arg(short, long)]
+    list: bool,
+
+    /// Folder for the files (default: ~/Videos/DownVid or ~/Music/DownVid).
+    #[arg(short = 'o', long, value_name = "DIR")]
+    output_dir: Option<PathBuf>,
+
+    /// Exact output file (one link only).
+    #[arg(short = 'O', long, value_name = "FILE")]
+    output: Option<PathBuf>,
+
+    /// Download every entry of a playlist/album/channel link.
+    #[arg(long)]
+    playlist: bool,
+
+    /// Parallel connections per download (1–16).
+    #[arg(short, long, default_value_t = download::DEFAULT_CONNECTIONS, value_name = "N",
+          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=16))]
+    connections: usize,
+
+    /// Use the cookies of a browser you are signed in with (passed to
+    /// yt-dlp), for content that needs login: chrome, firefox, edge, brave…
+    #[arg(long, value_name = "BROWSER")]
+    cookies_from_browser: Option<String>,
+
+    /// Netscape cookies file (passed to yt-dlp).
+    #[arg(long, value_name = "FILE")]
+    cookies: Option<PathBuf>,
+
+    /// yt-dlp to use instead of DownVid's managed copy.
+    #[arg(long = "yt-dlp", value_name = "PATH")]
+    ytdlp: Option<PathBuf>,
+
+    /// ffmpeg to use.
+    #[arg(long, value_name = "PATH")]
+    ffmpeg: Option<PathBuf>,
+
+    /// Do not check for yt-dlp updates (normally every 3 days).
+    #[arg(long)]
+    no_update: bool,
+
+    /// No progress output.
+    #[arg(long)]
+    quiet: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Show the tools DownVid uses (yt-dlp, ffmpeg, JavaScript runtime) and its folders.
+    Tools,
+    /// Update DownVid's yt-dlp now (installs it if missing).
+    Update,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+enum AudioChoice {
+    /// The original AAC stream when available (lossless, fastest).
+    M4a,
+    /// MP3 320 kbps.
+    Mp3,
+    /// MP3 V0 (~245 kbps VBR, smaller).
+    Mp3V0,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let opts = ToolOptions {
+        ytdlp: cli.ytdlp.clone(),
+        ffmpeg: cli.ffmpeg.clone(),
+        cookies_from_browser: cli.cookies_from_browser.clone(),
+        cookies: cli.cookies.clone(),
+        no_update: cli.no_update,
+        quiet: cli.quiet,
+    };
+    let result = match &cli.command {
+        Some(Cmd::Tools) => show_tools(&opts).map(|_| ExitCode::SUCCESS),
+        Some(Cmd::Update) => update(&opts).map(|_| ExitCode::SUCCESS),
+        None => run(&cli, &opts),
+    };
+    result.unwrap_or_else(|e| {
+        eprintln!("error: {e:#}");
+        ExitCode::FAILURE
+    })
+}
+
+fn managed_ytdlp() -> PathBuf {
+    tools::data_dir()
+        .join("bin")
+        .join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn show_tools(opts: &ToolOptions) -> Result<()> {
+    println!("downvid     {VERSION}");
+    let yt = opts
+        .ytdlp
+        .clone()
+        .or_else(|| std::env::var_os("DOWNVID_YTDLP").map(PathBuf::from))
+        .unwrap_or_else(managed_ytdlp);
+    match tools::version_of(&yt) {
+        Some(v) => println!("yt-dlp      {v} ({})", yt.display()),
+        None => println!("yt-dlp      not installed yet (downloaded on the first link)"),
+    }
+    match tools::find_ffmpeg(opts) {
+        Some(p) => {
+            let v = ffmpeg::FFmpeg { path: p.clone() }
+                .version()
+                .unwrap_or_default();
+            let v = v
+                .trim_start_matches("ffmpeg version ")
+                .split(' ')
+                .next()
+                .unwrap_or("?")
+                .to_string();
+            println!("ffmpeg      {v} ({})", p.display());
+        }
+        None => println!("ffmpeg      not found (downloaded on first need)"),
+    }
+    println!("JavaScript  {}", tools::js_runtime_status());
+    println!("videos      {}", names::default_dir(false).display());
+    println!("music       {}", names::default_dir(true).display());
+    println!("data        {}", tools::data_dir().display());
+    Ok(())
+}
+
+fn update(opts: &ToolOptions) -> Result<()> {
+    if opts.ytdlp.is_some() || std::env::var_os("DOWNVID_YTDLP").is_some() {
+        bail!("a pinned yt-dlp (--yt-dlp/DOWNVID_YTDLP) is not updated by DownVid");
+    }
+    let managed = managed_ytdlp();
+    if managed.is_file() {
+        let out = tools::update_ytdlp(&managed, opts.quiet)?;
+        if !out.is_empty() {
+            println!("{out}");
+        }
+    } else {
+        tools::install_ytdlp(opts.quiet)?;
+    }
+    println!(
+        "yt-dlp {}",
+        tools::version_of(&managed).unwrap_or_else(|| "?".into())
+    );
+    Ok(())
+}
+
+fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
+    let mut inputs = cli.urls.clone();
+    if let Some(f) = &cli.input {
+        let lines: Vec<String> = if f.as_os_str() == "-" {
+            std::io::stdin().lock().lines().collect::<Result<_, _>>()?
+        } else {
+            fs::read_to_string(f)
+                .with_context(|| format!("reading {}", f.display()))?
+                .lines()
+                .map(String::from)
+                .collect()
+        };
+        inputs.extend(
+            lines
+                .into_iter()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty() && !l.starts_with('#')),
+        );
+    }
+    if inputs.is_empty() {
+        bail!("no link given (try: downvid --help)");
+    }
+    if cli.output.is_some() && (inputs.len() > 1 || cli.playlist) {
+        bail!("--output takes one link; use --output-dir for several");
+    }
+
+    let mut failed = 0;
+    for text in &inputs {
+        let res = link::parse(text)
+            .ok_or_else(|| anyhow!("no link found in \"{text}\""))
+            .and_then(|l| {
+                if cli.playlist && !l.is_music_service() {
+                    run_playlist(cli, opts, &l)
+                } else {
+                    process(cli, opts, &l)
+                }
+            });
+        if let Err(e) = res {
+            failed += 1;
+            eprintln!("error: {e:#}");
+        }
+    }
+    if failed > 0 && inputs.len() > 1 {
+        eprintln!("{failed} of {} links failed", inputs.len());
+    }
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Lists a playlist's entries (flat, fast) and downloads each one.
+fn run_playlist(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
+    let yt = tools::ytdlp(opts, needs_js(l))?;
+    let sp = spinner(
+        format!("Reading the playlist ({})…", l.source_label()),
+        cli.quiet,
+    );
+    let json = yt.json(&l.url, &["--flat-playlist", "--yes-playlist"]);
+    sp.finish_and_clear();
+    let json = json.map_err(|e| friendly(e, l))?;
+    let v: serde_json::Value = serde_json::from_slice(&json)?;
+    let entries: Vec<String> = v["entries"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| {
+                    e["url"].as_str().map(String::from).or_else(|| {
+                        e["id"]
+                            .as_str()
+                            .map(|id| format!("https://www.youtube.com/watch?v={id}"))
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return process(cli, opts, l);
+    }
+    let title = v["title"].as_str().unwrap_or("Playlist");
+    eprintln!("{title}: {} entries", entries.len());
+    let mut failed = 0;
+    for (i, u) in entries.iter().enumerate() {
+        eprintln!("[{}/{}]", i + 1, entries.len());
+        let Some(el) = link::parse(u) else { continue };
+        if let Err(e) = process(cli, opts, &el) {
+            failed += 1;
+            eprintln!("error: {e:#}");
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} playlist entries failed", entries.len());
+    }
+    Ok(())
+}
+
+fn needs_js(l: &SharedLink) -> bool {
+    l.platform == Platform::YouTube || l.is_music_service()
+}
+
+/// Turns an extraction error into the platform's friendly message.
+fn friendly(e: anyhow::Error, l: &SharedLink) -> anyhow::Error {
+    match e.downcast_ref::<ExtractError>() {
+        Some(x) => anyhow!("{}", ytdlp::friendly_error(&x.stderr, &l.source_label())),
+        None => e,
+    }
+}
+
+/// Where the options came from.
+enum Source {
+    Ytdlp {
+        info: Box<Info>,
+        link_meta: Option<Meta>,
+    },
+    Scan(scan::ScanResult),
+}
+
+fn spinner(msg: String, quiet: bool) -> ProgressBar {
+    if quiet {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::new_spinner();
+    pb.set_style(ProgressStyle::with_template("{spinner} {msg}").unwrap());
+    pb.enable_steady_tick(Duration::from_millis(120));
+    pb.set_message(msg);
+    pb
+}
+
+fn extract(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<Source> {
+    let yt = tools::ytdlp(opts, needs_js(l))?;
+    if l.is_music_service() {
+        return music_link(cli, &yt, l);
+    }
+    let sp = spinner(
+        format!("Reading the link ({})…", l.source_label()),
+        cli.quiet,
+    );
+    let first = ["--playlist-items", "1"];
+    // Plain pages: yt-dlp (thousands of extractors and embedded players)
+    // and DownVid's own scan run in parallel.
+    let (yt_res, scan_res) = if l.platform == Platform::Generic {
+        std::thread::scope(|s| {
+            let scan = s.spawn(|| scan::probe(&l.url));
+            let y = yt.json(&l.url, &first);
+            (
+                y,
+                Some(
+                    scan.join()
+                        .unwrap_or_else(|_| Err(anyhow!("page scan failed"))),
+                ),
+            )
+        })
+    } else {
+        (yt.json(&l.url, &first), None)
+    };
+    let yt_res = yt_res.and_then(|j| ytdlp::parse(&j));
+    let result = match (yt_res, scan_res) {
+        (Ok(info), _) if !info.formats.is_empty() || !info.direct_url.is_empty() => {
+            Ok(Source::Ytdlp {
+                info: Box::new(info),
+                link_meta: None,
+            })
+        }
+        (_, Some(Ok(sc))) if !sc.options.is_empty() => Ok(Source::Scan(sc)),
+        (Err(e), None)
+            if e.downcast_ref::<ExtractError>()
+                .is_some_and(|x| ytdlp::is_unsupported(&x.stderr)) =>
+        {
+            // The site has an extractor but it found nothing: try the page.
+            match scan::probe(&l.url) {
+                Ok(sc) if !sc.options.is_empty() => Ok(Source::Scan(sc)),
+                _ => Err(friendly(e, l)),
+            }
+        }
+        (Err(e), _) => Err(friendly(e, l)),
+        (Ok(_), _) => Err(anyhow!("No video found at this link.")),
+    };
+    sp.finish_and_clear();
+    result
+}
+
+/// Spotify/Deezer/Apple Music: read the track, search YouTube Music and take
+/// the first candidate whose duration matches (±5 s).
+fn music_link(cli: &Cli, yt: &YtDlp, l: &SharedLink) -> Result<Source> {
+    let sp = spinner(
+        format!("Reading the track on {}…", l.platform.label()),
+        cli.quiet,
+    );
+    let meta = music::from_link(&l.url);
+    sp.finish_and_clear();
+    let meta = meta?;
+    if !cli.quiet {
+        eprintln!(
+            "♪ {} ({}, {})",
+            meta.file_name(),
+            l.platform.label(),
+            human_duration(meta.duration)
+        );
+    }
+    let sp = spinner(
+        "Looking for the same track on YouTube Music…".into(),
+        cli.quiet,
+    );
+    let res = (|| -> Result<Source> {
+        let search = yt
+            .json(
+                &music::search_url(&meta),
+                &[
+                    "--flat-playlist",
+                    "--yes-playlist",
+                    "--playlist-items",
+                    "1-10",
+                ],
+            )
+            .map_err(|e| friendly(e, l).context("YouTube Music search failed"))?;
+        let cands = music::candidates(&search, &meta, 4)?;
+        sp.set_message(format!("Checking {} versions found…", cands.len()));
+        // Extracted in parallel: each candidate costs one yt-dlp run.
+        let infos: Vec<Info> = std::thread::scope(|s| {
+            let hs: Vec<_> = cands
+                .iter()
+                .map(|c| s.spawn(move || yt.json(c, &[]).and_then(|j| ytdlp::parse(&j)).ok()))
+                .collect();
+            hs.into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        let found: Vec<(String, f64)> = infos
+            .iter()
+            .map(|i| {
+                let b = ytdlp::music_basic(i, true);
+                let artist = if b.artist.is_empty() {
+                    b.uploader.trim_end_matches(" - Topic").to_string()
+                } else {
+                    b.artist
+                };
+                (artist, i.duration)
+            })
+            .collect();
+        match music::pick_recording(&meta, &found) {
+            Some(i) => Ok(Source::Ytdlp {
+                info: Box::new(infos[i].clone()),
+                link_meta: Some(meta.clone()),
+            }),
+            None => bail!("Could not find this track (same duration) on YouTube Music."),
+        }
+    })();
+    sp.finish_and_clear();
+    res
+}
+
+fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
+    let audio = cli.audio || cli.audio_format.is_some() || (l.prefers_audio() && !cli.video);
+    let source = extract(cli, opts, l)?;
+
+    let (title, options) = match &source {
+        Source::Ytdlp { info, .. } => {
+            let o = if audio {
+                ytdlp::audio_options(info)
+            } else {
+                ytdlp::video_options(info)?
+            };
+            (info.title.clone(), o)
+        }
+        Source::Scan(sc) => {
+            let o = if audio {
+                // ffmpeg takes the audio track of the smallest video.
+                let src = sc
+                    .options
+                    .iter()
+                    .min_by_key(|o| (o.height, o.size))
+                    .unwrap();
+                ytdlp::audio_from_source(
+                    &src.url,
+                    src.kind == Kind::Hls,
+                    src.headers.clone(),
+                    src.duration,
+                )
+            } else {
+                sc.options.clone()
+            };
+            (
+                if sc.title.is_empty() {
+                    l.host.clone()
+                } else {
+                    sc.title.clone()
+                },
+                o,
+            )
+        }
+    };
+    if options.is_empty() {
+        bail!(
+            "No {} found at this link.",
+            if audio { "audio" } else { "video" }
+        );
+    }
+
+    if cli.list {
+        println!("{title}");
+        for (i, o) in options.iter().enumerate() {
+            println!(
+                "  [{:>2}] {:<34} {:<6} {:>10}",
+                i + 1,
+                o.label,
+                o.kind.name(),
+                o.size_label()
+            );
+        }
+        return Ok(());
+    }
+
+    let opt = choose(&options, cli, audio)?;
+
+    // Tags for audio: the catalogs (iTunes/Deezer) are asked before the
+    // download starts.
+    let meta = if opt.kind == Kind::Audio {
+        let sp = spinner("Finding the song's metadata…".into(), cli.quiet);
+        let m = match &source {
+            Source::Ytdlp { info, link_meta } => music::resolve(
+                &ytdlp::music_basic(info, l.prefers_audio()),
+                link_meta.as_ref(),
+            ),
+            Source::Scan(sc) => music::resolve(
+                &music::Basic {
+                    title: title.clone(),
+                    uploader: l.host.clone(),
+                    thumbnail: sc.thumbnail.clone(),
+                    ..Default::default()
+                },
+                None,
+            ),
+        };
+        sp.finish_and_clear();
+        Some(m)
+    } else {
+        None
+    };
+
+    // ffmpeg is located (or downloaded) before the long download starts.
+    let ff = match opt.kind {
+        Kind::Mp4 => None,
+        _ => Some(tools::ffmpeg(opts)?),
+    };
+
+    let out = match &cli.output {
+        Some(p) => p.clone(),
+        None => {
+            let dir = cli
+                .output_dir
+                .clone()
+                .unwrap_or_else(|| names::default_dir(audio));
+            fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            let name = match &meta {
+                Some(m) => names::sanitize(&m.file_name()),
+                None => names::sanitize(&title),
+            };
+            names::unique_path(&dir, &name, opt.ext())
+        }
+    };
+    if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(d)?;
+    }
+
+    if !cli.quiet {
+        print_header(l, &opt, &title, meta.as_ref());
+    }
+
+    let parts = names::parts_dir(&out);
+    match (opt.kind, &ff) {
+        (Kind::Mp4, _) => {
+            let pb = bytes_bar(cli.quiet);
+            download::download_file(
+                &FileJob {
+                    url: &opt.url,
+                    headers: &opt.headers,
+                    dst: &out,
+                    chunk_size: opt.chunk_size,
+                    connections: cli.connections,
+                },
+                &pb,
+            )?;
+            pb.finish_and_clear();
+        }
+        (Kind::Merge, Some(ff)) => run_merge(cli, &opt, ff, &parts, &out)?,
+        (Kind::Hls, Some(ff)) => run_hls(cli, &opt, ff, &parts, &out)?,
+        (Kind::Audio, Some(ff)) => run_audio(cli, &opt, ff, meta.as_ref().unwrap(), &parts, &out)?,
+        _ => unreachable!("ffmpeg is resolved for every kind but mp4"),
+    }
+    let _ = fs::remove_dir_all(&parts);
+
+    let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    if !std::io::stdout().is_terminal() {
+        // Piped: the path alone, for scripts.
+        println!("{}", out.display());
+    }
+    if !cli.quiet {
+        eprintln!("✓ Saved {} ({})", out.display(), human_bytes(size));
+    }
+    Ok(())
+}
+
+fn print_header(l: &SharedLink, opt: &DlOption, title: &str, meta: Option<&Meta>) {
+    let shown = meta
+        .map(|m| m.file_name())
+        .unwrap_or_else(|| title.to_string());
+    eprintln!("▶ {shown}");
+    let mut line = vec![l.source_label()];
+    if opt.duration > 0.0 {
+        line.push(human_duration(opt.duration));
+    }
+    line.push(opt.label.clone());
+    line.push(opt.size_label());
+    eprintln!("  {}", line.join(" · "));
+    if let Some(m) = meta {
+        let mut tags = Vec::new();
+        if !m.album.is_empty() {
+            tags.push(m.album.clone());
+        }
+        if !m.year.is_empty() {
+            tags.push(m.year.clone());
+        }
+        if m.track > 0 {
+            tags.push(format!("track {}", m.track));
+        }
+        if !tags.is_empty() {
+            eprintln!("  {} (tags: {})", tags.join(" · "), m.source);
+        }
+    }
+}
+
+/// The option the flags ask for: --pick N, the audio format, or the video
+/// quality (best, worst, or the best at or below a height).
+fn choose(options: &[DlOption], cli: &Cli, audio: bool) -> Result<DlOption> {
+    if let Some(n) = cli.pick {
+        return options.get(n.wrapping_sub(1)).cloned().ok_or_else(|| {
+            anyhow!(
+                "--pick {n}: there are {} options (see --list)",
+                options.len()
+            )
+        });
+    }
+    if audio {
+        let want = cli.audio_format.unwrap_or(AudioChoice::M4a);
+        let mp3_copy = |o: &DlOption| {
+            o.audio_format == Some(AudioFormat::Mp3) && o.audio_quality == Some(AudioQuality::Copy)
+        };
+        let found = options.iter().find(|o| match want {
+            AudioChoice::M4a => o.audio_format == Some(AudioFormat::M4a),
+            AudioChoice::Mp3 => o.audio_quality == Some(AudioQuality::Mp3_320) || mp3_copy(o),
+            AudioChoice::Mp3V0 => o.audio_quality == Some(AudioQuality::Mp3V0) || mp3_copy(o),
+        });
+        return Ok(found.unwrap_or(&options[0]).clone());
+    }
+    pick_quality(options, &cli.quality)
+}
+
+fn pick_quality(options: &[DlOption], quality: &str) -> Result<DlOption> {
+    let q = quality.trim().to_lowercase();
+    let q = q.trim_end_matches('p');
+    Ok(match q {
+        "best" | "" => options[0].clone(),
+        "worst" => options[options.len() - 1].clone(),
+        h => {
+            let max: u32 = h
+                .parse()
+                .map_err(|_| anyhow!("--quality: use best, worst or a height such as 720"))?;
+            options
+                .iter()
+                .find(|o| o.height > 0 && o.height <= max)
+                .or_else(|| options.last())
+                .unwrap()
+                .clone()
+        }
+    })
+}
+
+fn bytes_bar(quiet: bool) -> ProgressBar {
+    if quiet {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::new(0);
+    pb.set_style(
+        ProgressStyle::with_template(
+            "  {bar:32.cyan/blue} {percent:>3}% {binary_bytes:>9}/{binary_total_bytes:<9} {binary_bytes_per_sec:>11} ETA {eta}",
+        )
+        .unwrap()
+        .progress_chars("━━─"),
+    );
+    pb.enable_steady_tick(Duration::from_millis(200));
+    pb
+}
+
+fn step_bar(quiet: bool, template: &str) -> ProgressBar {
+    if quiet {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::new(0);
+    pb.set_style(
+        ProgressStyle::with_template(template)
+            .unwrap()
+            .progress_chars("━━─"),
+    );
+    pb.enable_steady_tick(Duration::from_millis(200));
+    pb
+}
+
+/// Moves a finished file from the parts folder into place.
+fn finish_into(tmp_out: &Path, out: &Path) -> Result<()> {
+    if fs::rename(tmp_out, out).is_err() {
+        // Another drive (Windows): copy instead.
+        fs::copy(tmp_out, out).with_context(|| format!("saving {}", out.display()))?;
+    }
+    Ok(())
+}
+
+fn run_merge(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Path) -> Result<()> {
+    fs::create_dir_all(parts)?;
+    let video = parts.join("video");
+    let audio = parts.join("audio");
+    let pb = bytes_bar(cli.quiet);
+    // Both inputs download at the same time, sharing the connections.
+    let conns = if o.audio_url.is_some() {
+        cli.connections.div_ceil(2)
+    } else {
+        cli.connections
+    };
+    std::thread::scope(|s| -> Result<()> {
+        let a = o.audio_url.as_ref().map(|au| {
+            let (pb, audio) = (&pb, &audio);
+            s.spawn(move || {
+                download::download_file(
+                    &FileJob {
+                        url: au,
+                        headers: &o.headers,
+                        dst: audio,
+                        chunk_size: o.chunk_size,
+                        connections: conns,
+                    },
+                    pb,
+                )
+            })
+        });
+        download::download_file(
+            &FileJob {
+                url: &o.url,
+                headers: &o.headers,
+                dst: &video,
+                chunk_size: o.chunk_size,
+                connections: conns,
+            },
+            &pb,
+        )?;
+        if let Some(a) = a {
+            a.join().map_err(|_| anyhow!("audio download failed"))??;
+        }
+        Ok(())
+    })?;
+    pb.finish_and_clear();
+    let sp = spinner("Merging video and audio…".into(), cli.quiet);
+    let tmp_out = parts.join("out.mp4");
+    let inputs: Vec<&Path> = if o.audio_url.is_some() {
+        vec![&video, &audio]
+    } else {
+        vec![&video]
+    };
+    let r = ff.copy_to_mp4(&inputs, &tmp_out);
+    sp.finish_and_clear();
+    r?;
+    finish_into(&tmp_out, out)
+}
+
+fn run_hls(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Path) -> Result<()> {
+    let pb = step_bar(
+        cli.quiet,
+        "  {bar:32.cyan/blue} {pos}/{len} segments {per_sec:>12} ETA {eta}",
+    );
+    let fetched = hls::download(
+        &o.url,
+        o.audio_url.as_deref(),
+        &o.headers,
+        parts,
+        cli.connections,
+        &pb,
+    )?;
+    pb.finish_and_clear();
+    let sp = spinner("Copying into MP4…".into(), cli.quiet);
+    let tmp_out = parts.join("out.mp4");
+    let mut inputs: Vec<&Path> = vec![&fetched.video];
+    if let Some(a) = &fetched.audio {
+        inputs.push(a);
+    }
+    let r = ff.copy_to_mp4(&inputs, &tmp_out);
+    sp.finish_and_clear();
+    r?;
+    finish_into(&tmp_out, out)
+}
+
+/// Downloads the audio source and the cover in parallel, then makes the
+/// M4A/MP3 (copy or encode + tags + square cover) in one ffmpeg pass. HLS
+/// sources are read by ffmpeg directly.
+fn run_audio(
+    cli: &Cli,
+    o: &DlOption,
+    ff: &ffmpeg::FFmpeg,
+    meta: &Meta,
+    parts: &Path,
+    out: &Path,
+) -> Result<()> {
+    fs::create_dir_all(parts)?;
+    let cover_path = parts.join("cover");
+    let src = parts.join("src");
+    let pb = bytes_bar(cli.quiet || o.source_hls);
+    let cover = std::thread::scope(|s| -> Result<Option<PathBuf>> {
+        let cover = s.spawn(|| -> Option<PathBuf> {
+            if meta.cover_url.is_empty() {
+                return None;
+            }
+            match net::get_bytes(&meta.cover_url, &net::Headers::new(), 10 << 20) {
+                Ok((b, _)) if b.len() > 100 => {
+                    fs::write(&cover_path, b).ok().map(|_| cover_path.clone())
+                }
+                _ => None,
+            }
+        });
+        if !o.source_hls {
+            download::download_file(
+                &FileJob {
+                    url: &o.url,
+                    headers: &o.headers,
+                    dst: &src,
+                    chunk_size: o.chunk_size,
+                    connections: cli.connections,
+                },
+                &pb,
+            )?;
+        }
+        Ok(cover.join().ok().flatten())
+    })?;
+    pb.finish_and_clear();
+
+    let input = if o.source_hls {
+        o.url.clone()
+    } else {
+        src.to_string_lossy().into_owned()
+    };
+    let mut tags = vec![
+        ("title", meta.title.clone()),
+        ("artist", meta.artist.clone()),
+        ("album", meta.album.clone()),
+        ("album_artist", meta.album_artist.clone()),
+        ("date", meta.year.clone()),
+    ];
+    if meta.track > 0 {
+        tags.push(("track", meta.track.to_string()));
+    }
+    let spec = AudioSpec {
+        format: o.audio_format.unwrap_or(AudioFormat::M4a),
+        quality: o.audio_quality.unwrap_or(AudioQuality::Copy),
+        tags,
+        cover,
+        crop_cover: !meta.cover_square,
+        duration: if meta.duration > 0.0 {
+            meta.duration
+        } else {
+            o.duration
+        },
+        headers: o.headers.clone(),
+    };
+    let label = if spec.quality == AudioQuality::Copy {
+        "Tagging   "
+    } else {
+        "Converting"
+    };
+    let cb = step_bar(
+        cli.quiet,
+        &format!("  {label} {{bar:32.cyan/blue}} {{percent:>3}}%"),
+    );
+    cb.set_length(1000);
+    let tmp_out = parts.join(format!("out.{}", spec.format.ext()));
+    ff.encode_audio(&input, &spec, &tmp_out, |p| {
+        cb.set_position((p * 1000.0) as u64)
+    })
+    .context("audio conversion")?;
+    cb.finish_and_clear();
+    finish_into(&tmp_out, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opt(h: u32) -> DlOption {
+        let mut o = DlOption::new(Kind::Merge, format!("u{h}"));
+        o.height = h;
+        o
+    }
+
+    #[test]
+    fn quality_selection() {
+        let opts = vec![opt(2160), opt(1080), opt(720), opt(360)];
+        assert_eq!(pick_quality(&opts, "best").unwrap().height, 2160);
+        assert_eq!(pick_quality(&opts, "worst").unwrap().height, 360);
+        assert_eq!(pick_quality(&opts, "1080").unwrap().height, 1080);
+        assert_eq!(pick_quality(&opts, "900p").unwrap().height, 720);
+        assert_eq!(pick_quality(&opts, "240").unwrap().height, 360);
+        assert!(pick_quality(&opts, "high").is_err());
+    }
+
+    #[test]
+    fn cli_parses() {
+        let c = Cli::try_parse_from([
+            "downvid",
+            "-a",
+            "--audio-format",
+            "mp3-v0",
+            "-c",
+            "4",
+            "https://x",
+        ])
+        .unwrap();
+        assert!(c.audio);
+        assert_eq!(c.audio_format, Some(AudioChoice::Mp3V0));
+        assert_eq!(c.connections, 4);
+        assert!(Cli::try_parse_from(["downvid", "-c", "40", "u"]).is_err());
+        assert!(Cli::try_parse_from(["downvid", "--audio", "--video", "u"]).is_err());
+        let t = Cli::try_parse_from(["downvid", "tools"]).unwrap();
+        assert!(matches!(t.command, Some(Cmd::Tools)));
+    }
+
+    #[test]
+    fn audio_choice() {
+        let info = ytdlp::parse(include_bytes!("../tests/fixtures/youtube.json")).unwrap();
+        let opts = ytdlp::audio_options(&info);
+        let cli = Cli::try_parse_from(["downvid", "--audio-format", "mp3", "u"]).unwrap();
+        assert_eq!(
+            choose(&opts, &cli, true).unwrap().audio_quality,
+            Some(AudioQuality::Mp3_320)
+        );
+        let cli = Cli::try_parse_from(["downvid", "u"]).unwrap();
+        assert_eq!(
+            choose(&opts, &cli, true).unwrap().audio_quality,
+            Some(AudioQuality::Copy)
+        );
+        let cli = Cli::try_parse_from(["downvid", "-p", "3", "u"]).unwrap();
+        assert_eq!(
+            choose(&opts, &cli, true).unwrap().audio_quality,
+            Some(AudioQuality::Mp3V0)
+        );
+        let cli = Cli::try_parse_from(["downvid", "-p", "9", "u"]).unwrap();
+        assert!(choose(&opts, &cli, true).is_err());
+    }
+
+    #[test]
+    fn verify_cli() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

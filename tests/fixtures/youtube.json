@@ -1,0 +1,37 @@
+{
+  "id": "abc123",
+  "title": "Artist A - Song (Official Video)",
+  "_type": "video",
+  "extractor_key": "Youtube",
+  "webpage_url": "https://www.youtube.com/watch?v=abc123",
+  "duration": 225,
+  "uploader": "Artist A - Topic",
+  "channel": "Artist A - Topic",
+  "track": "Song",
+  "artist": null,
+  "artists": ["Artist A", "Artist B"],
+  "album": "Album",
+  "release_year": 2024,
+  "thumbnail": "https://example.com/maxres.jpg",
+  "thumbnails": [
+    {"url": "https://example.com/hq.jpg", "width": 480, "height": 360},
+    {"url": "https://example.com/square.jpg", "width": 544, "height": 544},
+    {"url": "https://example.com/maxres.jpg", "width": 1280, "height": 720}
+  ],
+  "formats": [
+    {"format_id": "sb0", "url": "https://example.com/sb0", "ext": "mhtml", "protocol": "mhtml", "vcodec": "none", "acodec": "none"},
+    {"format_id": "140-drc", "url": "https://example.com/140drc", "ext": "m4a", "protocol": "https", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.48, "filesize": 3600000},
+    {"format_id": "140", "url": "https://example.com/140", "ext": "m4a", "protocol": "https", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.48, "filesize": 3600000, "downloader_options": {"http_chunk_size": 10485760}},
+    {"format_id": "773", "url": "https://example.com/773", "ext": "m4a", "protocol": "https", "vcodec": null, "acodec": null, "format_note": "medium", "tbr": 336.6},
+    {"format_id": "251", "url": "https://example.com/251", "ext": "webm", "protocol": "https", "vcodec": "none", "acodec": "opus", "abr": 135.0, "filesize": 3900000},
+    {"format_id": "18", "url": "https://example.com/18", "ext": "mp4", "protocol": "https", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360, "width": 640, "fps": 25, "tbr": 500, "filesize_approx": 14000000},
+    {"format_id": "136", "url": "https://example.com/136", "ext": "mp4", "protocol": "https", "vcodec": "avc1.4d401f", "acodec": "none", "height": 720, "width": 1280, "fps": 25, "tbr": 1500, "filesize": 20000000},
+    {"format_id": "247", "url": "https://example.com/247", "ext": "webm", "protocol": "https", "vcodec": "vp9", "acodec": "none", "height": 720, "width": 1280, "fps": 25, "tbr": 1400, "filesize": 18000000},
+    {"format_id": "137", "url": "https://example.com/137", "ext": "mp4", "protocol": "https", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "width": 1920, "fps": 25, "tbr": 4000, "filesize": 50000000, "downloader_options": {"http_chunk_size": 10485760}},
+    {"format_id": "248", "url": "https://example.com/248", "ext": "webm", "protocol": "https", "vcodec": "vp9", "acodec": "none", "height": 1080, "width": 1920, "fps": 25, "tbr": 3000, "filesize": 40000000},
+    {"format_id": "248-dash", "url": "https://example.com/248dash", "ext": "webm", "protocol": "http_dash_segments", "vcodec": "vp9", "acodec": "none", "height": 1080},
+    {"format_id": "313", "url": "https://example.com/313", "ext": "webm", "protocol": "https", "vcodec": "vp9", "acodec": "none", "height": 2160, "width": 3840, "fps": 25, "tbr": 18000, "filesize": 300000000},
+    {"format_id": "401", "url": "https://example.com/401", "ext": "mp4", "protocol": "https", "vcodec": "av01.0.12M.08", "acodec": "none", "height": 2160, "width": 3840, "fps": 25, "tbr": 15000, "filesize": 250000000},
+    {"format_id": "999", "url": "https://example.com/drm", "ext": "mp4", "protocol": "https", "vcodec": "avc1.640028", "acodec": "none", "height": 1440, "has_drm": true}
+  ]
+}

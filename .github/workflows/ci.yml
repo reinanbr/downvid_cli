@@ -1,0 +1,201 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # Offline tests: option selection, playlists, metadata matching, the
+      # parallel downloader against a local server, CLI parsing.
+      - name: Tests
+        run: cargo test --locked
+
+  # The real thing, starting with the project's first test (a YouTube Music
+  # song saved as a tagged M4A). YouTube sometimes asks datacenter IPs for a
+  # bot check, so a failure here does not fail the workflow.
+  download-test:
+    name: Download test (${{ matrix.os }})
+    needs: test
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Downloads yt-dlp, a JavaScript runtime and ffmpeg when missing, as
+      # on a user's first run.
+      - name: Network tests
+        run: cargo test --release --locked -- --ignored --nocapture
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - name: windows-x86_64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # Static musl binaries run on any Linux distribution.
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
+
+      - name: Build
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            export DV_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          target="${{ matrix.target }}"
+          # ring's C code must be built against musl too (musl-tools only
+          # ships musl-gcc, not the <arch>-linux-musl-gcc that cc looks for).
+          if [[ "$target" == *-musl ]]; then
+            export "CC_${target//-/_}=musl-gcc"
+          fi
+          cargo build --release --locked --target "$target"
+
+      # Stable file names: the README links to
+      # releases/latest/download/downvid-<platform>.<ext>, which always
+      # resolves to the newest release. The version shows in the asset's label.
+      - name: Package
+        shell: bash
+        run: |
+          name="downvid-${{ matrix.name }}"
+          mkdir -p "stage/$name" dist
+          cp README.md LICENSE CHANGELOG.md "stage/$name/"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp "target/${{ matrix.target }}/release/downvid.exe" "stage/$name/"
+            (cd stage && 7z a -tzip -bso0 "../dist/$name.zip" "$name")
+          else
+            cp "target/${{ matrix.target }}/release/downvid" "stage/$name/"
+            "stage/$name/downvid" --version
+            tar -C stage -czf "dist/$name.tar.gz" "$name"
+          fi
+          ls -l dist
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: downvid-${{ matrix.name }}
+          path: dist/
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 14 }}
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: downvid-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums and notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          (cd dist && sha256sum downvid-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          # A missing CHANGELOG section must not block the release: GitHub's
+          # generated notes are used instead.
+          scripts/changelog_section.sh "$version" > RELEASE_NOTES.md \
+            || { echo "::warning::No CHANGELOG.md section for $version"; : > RELEASE_NOTES.md; }
+
+      # Works both for `git push origin vX.Y.Z` (creates the release) and for
+      # a release created on GitHub's site (only attaches the files, keeping
+      # the notes written there).
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          files=()
+          for f in dist/downvid-*; do
+            platform="$(basename "$f")"; platform="${platform#downvid-}"; platform="${platform%%.*}"
+            files+=("$f#DownVid CLI $version · $platform")
+          done
+          files+=(dist/SHA256SUMS.txt)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            if [ -s RELEASE_NOTES.md ]; then
+              notes=(--notes-file RELEASE_NOTES.md)
+            else
+              notes=(--generate-notes)
+            fi
+            # Tags such as v1.0.0-beta.1 are marked as pre-releases.
+            pre=()
+            [[ "$TAG" == *-* ]] && pre=(--prerelease)
+            gh release create "$TAG" --verify-tag --title "DownVid CLI $TAG" \
+              "${notes[@]}" "${pre[@]}" "${files[@]}"
+          fi

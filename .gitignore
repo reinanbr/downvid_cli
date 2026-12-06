@@ -1,0 +1,18 @@
+# Cargo build output
+/target/
+
+# Release packaging (CI)
+/dist/
+/stage/
+
+# Partial downloads left by a local test run
+*.part
+*.part.dvstate
+*.parts/
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+.*.swp
+.DS_Store
