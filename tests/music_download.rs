@@ -150,4 +150,66 @@ fn prints_help_and_version() {
     let (ok, stdout, _) = downvid(&["--help"]);
     assert!(ok);
     assert!(stdout.contains("--audio-format"));
+    assert!(stdout.contains("music"), "the music subcommand is listed");
+}
+
+#[test]
+#[ignore = "network: searches YouTube Music"]
+fn music_search_lists_songs_with_details() {
+    let (ok, stdout, stderr) = downvid(&[
+        "music",
+        "-s",
+        "b lou bank account instrumental",
+        "-n",
+        "5",
+        "--list",
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("songs found on YouTube Music"), "{stdout}");
+    let line = stdout
+        .lines()
+        .skip_while(|l| !l.ends_with(". Bank Account (Instrumental)"))
+        .nth(1)
+        .unwrap_or_else(|| panic!("the song is not in the list:\n{stdout}"));
+    // Artist · duration · year · album (type) · plays
+    assert!(line.contains("B Lou · 2:2"), "{line}");
+    assert!(line.contains(" · 2017 · "), "{line}");
+    assert!(line.contains("plays"), "{line}");
+}
+
+#[test]
+#[ignore = "network: searches YouTube Music and downloads the pick"]
+fn music_search_downloads_the_pick() {
+    let dir = temp_dir("music-search");
+    let (ok, _, stderr) = downvid(&[
+        "music",
+        "-s",
+        "B Lou Bank Account Instrumental",
+        "-n",
+        "1",
+        "--pick",
+        "1",
+        "-o",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(ok, "downvid failed:\n{stderr}");
+    let file = only_file(&dir);
+    assert_eq!(
+        file.file_name().unwrap(),
+        "B Lou - Bank Account (Instrumental).m4a"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn music_search_checks_its_arguments() {
+    let (ok, _, stderr) = downvid(&["music"]);
+    assert!(!ok);
+    assert!(stderr.contains("--search"), "{stderr}");
+    let (ok, _, stderr) = downvid(&["music", "-s", "x", "-n", "0"]);
+    assert!(!ok);
+    assert!(stderr.contains("1..=100"), "{stderr}");
+    let (ok, stdout, _) = downvid(&["music", "--help"]);
+    assert!(ok);
+    assert!(stdout.contains("--pick"), "{stdout}");
 }

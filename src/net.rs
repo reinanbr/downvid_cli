@@ -117,6 +117,36 @@ pub fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
     serde_json::from_slice(&b).with_context(|| format!("invalid JSON from {}", short_url(url)))
 }
 
+/// POST a JSON body and decode the JSON answer (InnerTube APIs).
+pub fn post_json(
+    url: &str,
+    headers: &Headers,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut req = agent().post(url).header("Content-Type", "application/json");
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let mut resp = req
+        .send(serde_json::to_vec(body)?)
+        .with_context(|| format!("request to {}", short_url(url)))?;
+    let code = resp.status().as_u16();
+    if !(200..300).contains(&code) {
+        return Err(HttpStatus {
+            code,
+            url: url.to_string(),
+        }
+        .into());
+    }
+    let b = resp
+        .body_mut()
+        .with_config()
+        .limit(8 << 20)
+        .read_to_vec()
+        .with_context(|| format!("reading {}", short_url(url)))?;
+    serde_json::from_slice(&b).with_context(|| format!("invalid JSON from {}", short_url(url)))
+}
+
 /// Follows redirects and returns the final URL (short links).
 pub fn resolve_redirects(url: &str) -> Result<String> {
     let mut resp = get(url, &Headers::new())?;

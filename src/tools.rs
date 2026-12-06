@@ -85,6 +85,21 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Serializes tool installs and updates across DownVid processes: several
+/// can start at once on a first run (`downvid a & downvid b`, a script, the
+/// tests). Held until the returned file is dropped; the OS releases it if a
+/// process dies, so a crash never leaves a stale lock behind.
+pub fn install_lock() -> Result<File> {
+    fs::create_dir_all(bin_dir())?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(bin_dir().join(".install.lock"))?;
+    f.lock().context("locking DownVid's tools folder")?;
+    Ok(f)
+}
+
 /// Finds an executable on the PATH (with PATHEXT on Windows).
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -157,7 +172,9 @@ fn spinner(msg: String, quiet: bool) -> ProgressBar {
 }
 
 /// Streams a URL into a file with a progress bar (tools are tens of MB).
-fn fetch_to(url: &str, dst: &Path, what: &str, quiet: bool) -> Result<()> {
+/// The file appears under `dst` only when complete (and, with `executable`,
+/// already runnable), so another process never runs a half-written tool.
+fn fetch_to(url: &str, dst: &Path, what: &str, executable: bool, quiet: bool) -> Result<()> {
     if let Some(d) = dst.parent() {
         fs::create_dir_all(d)?;
     }
@@ -178,7 +195,7 @@ fn fetch_to(url: &str, dst: &Path, what: &str, quiet: bool) -> Result<()> {
         pb.set_message(format!("Downloading {what}"));
         pb
     };
-    let tmp = dst.with_extension("download");
+    let tmp = dst.with_extension(format!("{}.download", std::process::id()));
     let res = (|| -> Result<()> {
         let mut out = BufWriter::new(File::create(&tmp)?);
         let mut r = resp.body_mut().as_reader();
@@ -192,6 +209,10 @@ fn fetch_to(url: &str, dst: &Path, what: &str, quiet: bool) -> Result<()> {
             pb.inc(n as u64);
         }
         out.flush()?;
+        drop(out);
+        if executable {
+            make_executable(&tmp)?;
+        }
         Ok(())
     })();
     pb.finish_and_clear();
@@ -199,7 +220,10 @@ fn fetch_to(url: &str, dst: &Path, what: &str, quiet: bool) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e.context(format!("downloading {what}")));
     }
-    fs::rename(&tmp, dst)?;
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(anyhow::Error::from(e).context(format!("saving {}", dst.display())));
+    }
     Ok(())
 }
 
@@ -228,8 +252,7 @@ pub fn install_ytdlp(quiet: bool) -> Result<PathBuf> {
         ytdlp_asset()?
     );
     let dst = managed_ytdlp();
-    fetch_to(&url, &dst, "yt-dlp", quiet)?;
-    make_executable(&dst)?;
+    fetch_to(&url, &dst, "yt-dlp", true, quiet)?;
     save_state(&ToolState {
         ytdlp_checked: now(),
     });
@@ -288,9 +311,17 @@ pub fn ytdlp(opts: &ToolOptions, needs_js: bool) -> Result<YtDlp> {
         Some(p) => (user_path(&p)?, false),
         None => {
             let m = managed_ytdlp();
+            let due = || now().saturating_sub(load_state().ytdlp_checked) > UPDATE_EVERY.as_secs();
+            // Another process may be installing or updating it: wait for it,
+            // then look again before doing the same work.
+            let _lock = if !m.is_file() || (!opts.no_update && due()) {
+                Some(install_lock()?)
+            } else {
+                None
+            };
             if m.is_file() {
                 if !opts.no_update
-                    && now().saturating_sub(load_state().ytdlp_checked) > UPDATE_EVERY.as_secs()
+                    && due()
                     && let Err(e) = update_ytdlp(&m, opts.quiet)
                 {
                     eprintln!("warning: yt-dlp update failed (keeping the current version): {e}");
@@ -388,12 +419,14 @@ pub fn js_runtime(quiet: bool) -> Result<Option<String>> {
     }
     let q = bin_dir().join(format!("qjs{EXE}"));
     if !q.is_file() {
-        let url = format!(
-            "https://github.com/quickjs-ng/quickjs/releases/latest/download/{}",
-            qjs_asset()?
-        );
-        fetch_to(&url, &q, "QuickJS (for YouTube)", quiet)?;
-        make_executable(&q)?;
+        let _lock = install_lock()?;
+        if !q.is_file() {
+            let url = format!(
+                "https://github.com/quickjs-ng/quickjs/releases/latest/download/{}",
+                qjs_asset()?
+            );
+            fetch_to(&url, &q, "QuickJS (for YouTube)", true, quiet)?;
+        }
     }
     Ok(Some(format!("quickjs:{}", q.display())))
 }
@@ -445,6 +478,10 @@ pub fn ffmpeg(opts: &ToolOptions) -> Result<FFmpeg> {
     if opts.ffmpeg.is_some() || std::env::var_os("DOWNVID_FFMPEG").is_some() {
         bail!("the ffmpeg given with --ffmpeg/DOWNVID_FFMPEG was not found");
     }
+    let _lock = install_lock()?;
+    if let Some(path) = find_ffmpeg(opts) {
+        return Ok(FFmpeg { path }); // installed by another DownVid meanwhile
+    }
     install_ffmpeg(opts.quiet).map(|path| FFmpeg { path })
 }
 
@@ -461,23 +498,34 @@ pub fn install_ffmpeg(quiet: bool) -> Result<PathBuf> {
     };
     let url = format!("https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/{asset}");
     let dir = managed_ffmpeg().parent().unwrap().to_path_buf();
-    fs::create_dir_all(&dir)?;
-    let archive = dir.join(asset);
+    // Unpacked into a staging folder that becomes `dir` only when complete.
+    let staging = bin_dir().join(format!("ffmpeg.{}.tmp", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let archive = staging.join(asset);
     if !quiet {
         eprintln!("ffmpeg was not found; downloading a static build (once).");
     }
-    fetch_to(&url, &archive, "ffmpeg", quiet)?;
-    let sp = spinner("Unpacking ffmpeg…".into(), quiet);
-    let res = unpack_ffmpeg(&archive, &dir);
-    sp.finish_and_clear();
-    let _ = fs::remove_file(&archive);
-    res?;
-    let bin = managed_ffmpeg();
-    make_executable(&bin)?;
-    if !bin.is_file() {
-        bail!("ffmpeg missing from {asset}");
+    let res = (|| -> Result<()> {
+        fetch_to(&url, &archive, "ffmpeg", false, quiet)?;
+        let sp = spinner("Unpacking ffmpeg…".into(), quiet);
+        let res = unpack_ffmpeg(&archive, &staging);
+        sp.finish_and_clear();
+        let _ = fs::remove_file(&archive);
+        res?;
+        let bin = staging.join(format!("ffmpeg{EXE}"));
+        if !bin.is_file() {
+            bail!("ffmpeg missing from {asset}");
+        }
+        make_executable(&bin)?;
+        let _ = fs::remove_dir_all(&dir); // a broken earlier install
+        fs::rename(&staging, &dir).with_context(|| format!("saving {}", dir.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&staging);
     }
-    Ok(bin)
+    res.map(|()| managed_ffmpeg())
 }
 
 #[cfg(unix)]

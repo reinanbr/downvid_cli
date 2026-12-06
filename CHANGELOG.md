@@ -17,6 +17,12 @@ All notable changes to this project are documented here. The format follows
   Facebook, SoundCloud and the thousands of other sites yt-dlp supports;
   plain web pages with MP4/HLS players through DownVid's own page scan
   (tags, metadata, JSON-LD, URLs inside scripts, iframes one level deep).
+- `downvid music -s "song or artist"`: searches YouTube Music and lists the
+  songs found, with the total, each with artist, duration, year, album
+  (album, single or EP), play count and the explicit mark; typing a number
+  downloads that song (M4A with tags and cover, or `--audio-format`,
+  `--video`). `-n` lists up to 100 songs, `--pick N` chooses without
+  asking, `--list` only lists.
 - Spotify, Deezer and Apple Music track links: the track's metadata is read
   from the service and the same recording is found on YouTube Music (same
   duration ±5 s; the closest artist wins among the versions found, checked
@@ -36,7 +42,8 @@ All notable changes to this project are documented here. The format follows
 - Managed tools: DownVid downloads its own yt-dlp and keeps it updated
   (every 3 days, or `downvid update`), uses Deno/Node.js/Bun for YouTube's
   JavaScript challenges or downloads QuickJS, and downloads a static ffmpeg
-  when none is installed. `downvid tools` shows what is in use.
+  when none is installed. `downvid tools` shows what is in use. Several
+  DownVid processes started together install each tool only once.
 - Playlists (`--playlist`), several links per call, links read from a file
   or standard input (`-i`), browser cookies for content that needs login
   (`--cookies-from-browser`, `--cookies`).

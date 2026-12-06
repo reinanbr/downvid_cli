@@ -48,10 +48,12 @@ Then open a new terminal and run `downvid <link>`. Other ways to install
 - [Install](#install)
 - [Download](#download)
 - [Using DownVid](#using-downvid)
+  - [Search YouTube Music](#search-youtube-music)
 - [Features](#features)
 - [How it works](#how-it-works)
   - [Architecture](#architecture)
   - [From a link to a file](#from-a-link-to-a-file)
+  - [Searching YouTube Music](#searching-youtube-music)
   - [Extractors](#extractors)
   - [Downloading and muxing](#downloading-and-muxing)
   - [Audio only](#audio-only)
@@ -103,7 +105,7 @@ downvid --version
 to a folder on your `PATH` (or run it from the unzipped folder) and use it
 from PowerShell or the Command Prompt.
 
-**From source** (Rust 1.88+): `cargo install --git https://github.com/reinanbr/downvid_cli`
+**From source** (Rust 1.89+): `cargo install --git https://github.com/reinanbr/downvid_cli`
 
 `SHA256SUMS.txt` in each release lets you check the files
 (`sha256sum -c SHA256SUMS.txt --ignore-missing`).
@@ -131,6 +133,7 @@ downvid "Look at this https://youtu.be/aqz-KE-bpKQ?si=x !"    # any text with a 
 | `downvid -l URL` | Lists every option with its size, then `downvid -p N URL` picks one |
 | `downvid --playlist URL` | Every entry of a playlist, album or channel |
 | `downvid -i links.txt` | Every link in a file (one per line, `#` comments); `-i -` reads standard input |
+| `downvid music -s "song or artist"` | Searches YouTube Music, lists the songs and downloads the one you pick ([below](#search-youtube-music)) |
 
 ```console
 $ downvid -l https://www.youtube.com/watch?v=aqz-KE-bpKQ
@@ -146,6 +149,48 @@ Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film
 
 Audio files get the song's **title, artist, album, year, track number and a
 square cover** written into them, so music players show them properly.
+
+### Search YouTube Music
+
+No link? Search for it: `downvid music -s` lists the songs YouTube Music
+finds, with the total, and asks which one to download. Type its number:
+
+```console
+$ downvid music -s "account bank instrumental"
+20 songs found on YouTube Music for "account bank instrumental":
+
+   1. Bank account
+      Conan Doobie · 2:53 · 2022 · Written on the heart (album) · 36 plays
+   2. Bank Account
+      DJ Max Star · 3:30 · 2020 · Bank Account (single) · 99M plays · explicit
+   3. Laughin' To The Bank
+      Chief Keef · 3:48 · 2012 · Finally Rich (album) · 11M plays
+  …
+  18. Bank Account (Instrumental)
+      B Lou · 2:22 · 2017 · Bank Account (single) · 18M plays
+  …
+
+Download which song? [1-20, Enter to cancel]: 18
+▶ B Lou - Bank Account (Instrumental)
+  YouTube Music · 2:21 · M4A · AAC 130 kbps · original · 2.3 MB
+  Bank Account (Instrumental) - Single · 2017 · track 1 (tags: itunes)
+✓ Saved /home/me/Music/DownVid/B Lou - Bank Account (Instrumental).m4a (2.3 MB)
+```
+
+Each song shows the **artist, duration, year, album (album, single or EP),
+play count** and whether it is **explicit**. The chosen song is saved like
+any YouTube Music link: M4A with tags and cover.
+
+| Option | Does |
+|---|---|
+| `-s, --search TEXT` | What to look for: song, artist or both (quotes are optional: `-s b lou bank account`) |
+| `-n, --limit N` | How many songs to list, 1–100 (default 20) |
+| `-p, --pick N` | Download song N without asking (scripts) |
+| `-l, --list` | Only list the songs |
+| `--audio-format mp3`, `--video`, `-o DIR`, `-O FILE` | As for links |
+
+Enter (or `q`) cancels. The answer can also be piped:
+`echo 1 | downvid music -s "b lou bank account"`.
 
 **Where files go**
 
@@ -179,6 +224,8 @@ yt-dlp now.
   with an MP4/HLS player (DownVid's own page scan).
 - **Music services**: Spotify, Deezer and Apple Music links are matched to
   the same recording on YouTube Music (their own audio is DRM-protected).
+- **Search**: `downvid music -s "song or artist"` lists YouTube Music songs
+  with artist, duration, year, album and plays; type a number to download.
 - **Video**: one option per resolution — H.264 up to 1080p for
   compatibility, VP9/AV1 above — always saved as **MP4**; separate
   video/audio streams and HLS are copied without re-encoding.
@@ -209,6 +256,7 @@ DownVid downloads the media itself.
 │ link      link classification: platform, music links                    │
 │ ytdlp     yt-dlp JSON → options, audio options, friendly errors         │
 │ music     tags (iTunes/Deezer), Spotify/Deezer/Apple → YouTube Music    │
+│ ytmusic   YouTube Music search: songs, albums, years (InnerTube)        │
 │ scan      generic page scan: tags, metadata, scripts, iframes           │
 │ hls       m3u8 parser, parallel segments, AES-128                       │
 │ download  parallel, resumable Range downloads                           │
@@ -218,8 +266,9 @@ DownVid downloads the media itself.
 └───────────┬───────────────────────────────┬─────────────────────────────┘
             │ child processes               │ HTTPS
             ▼                               ▼
-   yt-dlp (+ Deno/Node/Bun/QuickJS)    media CDNs, iTunes Search API,
-   ffmpeg                              Deezer API, GitHub (tool downloads)
+   yt-dlp (+ Deno/Node/Bun/QuickJS)    media CDNs, YouTube Music search,
+   ffmpeg                              iTunes Search API, Deezer API,
+                                       GitHub (tool downloads)
 ```
 
 ### From a link to a file
@@ -265,6 +314,24 @@ expand into one option per variant (resolution, bandwidth × duration size),
 live streams and DRM are rejected, direct files are probed
 (`Range: bytes=0-0`) for type and size, and files under 1 MB (previews)
 are hidden when the page has a real video.
+
+### Searching YouTube Music
+
+`downvid music -s` (`src/ytmusic.rs`) calls the InnerTube API that
+music.youtube.com itself uses (`WEB_REMIX` client), with the page's "Songs"
+filter: one request returns 20 songs with title, artists, album, duration,
+play count and the explicit badge; continuation tokens bring more pages
+(`-n` up to 100). The album pages of the results are then read in parallel
+for the **year** and the release type (album, single, EP) — a failed page
+only leaves the year blank. No region is sent, so YouTube answers for the
+region of your IP, the same one that will download the song. If YouTube
+ever refuses the built-in client version, the current one is read from
+music.youtube.com and the request repeated.
+
+yt-dlp is not used for the list: its flat search gives only titles and IDs,
+and a full extraction per result would take seconds each. The chosen song
+then goes through the normal pipeline (yt-dlp extraction, iTunes/Deezer
+tags, ffmpeg).
 
 ### Extractors
 
@@ -331,13 +398,13 @@ Plain MP4 downloads need neither ffmpeg nor a JavaScript runtime.
 ### Privacy
 
 DownVid has no server, account, analytics or ads. Everything runs on your
-computer; network requests go only to the sites you download from, to the
-public iTunes Search and Deezer APIs (music metadata) and to GitHub (tool
-downloads and yt-dlp updates).
+computer; network requests go only to the sites you download from (and
+YouTube Music when you search it), to the public iTunes Search and Deezer
+APIs (music metadata) and to GitHub (tool downloads and yt-dlp updates).
 
 ## Building
 
-Requirements: Rust 1.88 or newer (`rustup` recommended). No C libraries are
+Requirements: Rust 1.89 or newer (`rustup` recommended). No C libraries are
 needed: TLS is rustls with *ring*.
 
 ```bash
@@ -426,6 +493,7 @@ src/
   download.rs    parallel, resumable Range downloads
   ffmpeg.rs      ffmpeg invocations (copy into MP4, audio pass)
   tools.rs       managed yt-dlp, JavaScript runtime and ffmpeg
+  ytmusic.rs     YouTube Music search (downvid music -s)
   names.rs       output folders, file names valid on Linux and Windows
   model.rs       the download option shared by every extractor
   net.rs         HTTP agent, probes, retries

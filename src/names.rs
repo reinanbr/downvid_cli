@@ -34,14 +34,29 @@ pub fn sanitize(title: &str) -> String {
         })
         .collect();
     s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    // 120 characters, at most 180 bytes: with the folder, the extension and
+    // the `.part.dvstate` suffix it stays within Linux's 255-byte names and
+    // Windows' 260-character paths.
     let mut out = String::new();
+    let mut cut = false;
     for (i, c) in s.chars().enumerate() {
-        if i >= 80 || out.len() + c.len_utf8() > 180 {
+        if i >= 120 || out.len() + c.len_utf8() > 180 {
+            cut = true;
             break;
         }
         out.push(c);
     }
-    let mut out = out.trim_end_matches(['.', ' ']).trim_start().to_string();
+    // A long title is cut between words when that loses little.
+    if cut
+        && let Some(sp) = out.rfind(' ')
+        && out[..sp].chars().count() >= 80
+    {
+        out.truncate(sp);
+    }
+    let mut out = out
+        .trim_end_matches(['.', ' ', '-', ',', '(', '['])
+        .trim_start()
+        .to_string();
     if out.is_empty() {
         out = "download".into();
     }
@@ -91,11 +106,30 @@ mod tests {
 
     #[test]
     fn cuts_long_titles_on_char_boundaries() {
-        let s = sanitize(&"é".repeat(200));
-        assert_eq!(s.chars().count(), 80);
+        let s = sanitize(&"é".repeat(200)); // 2 bytes each: the byte cap wins
+        assert_eq!(s.chars().count(), 90);
+        assert_eq!(sanitize(&"e".repeat(200)).len(), 120);
         let e = sanitize(&"😀".repeat(100));
         assert!(e.len() <= 180);
         assert!(e.chars().all(|c| c == '😀'));
+    }
+
+    #[test]
+    fn cuts_long_titles_between_words() {
+        let title = "Karaoke Pro - Bank Account (Originally Performed by 21 Savage) \
+                     [Instrumental Version] - From the Album Karaoke Picks, Vol. 43 (Remastered)";
+        let s = sanitize(title);
+        assert_eq!(
+            s,
+            "Karaoke Pro - Bank Account (Originally Performed by 21 Savage) \
+             [Instrumental Version] - From the Album Karaoke Picks"
+        );
+        assert!(s.chars().count() <= 120);
+        // Short titles are untouched.
+        assert_eq!(
+            sanitize("B Lou - Bank Account (Instrumental)"),
+            "B Lou - Bank Account (Instrumental)"
+        );
     }
 
     #[test]

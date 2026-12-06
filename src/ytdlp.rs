@@ -673,6 +673,9 @@ pub fn friendly_error(stderr: &str, platform: &str) -> String {
                 "rate limit",
                 "too many requests",
                 "http error 429",
+                // YouTube's temporary block of an IP: "Video unavailable.
+                // This content isn't available, try again later."
+                "try again later",
             ],
             format!("{platform} is rate-limiting requests. Try again in a few minutes."),
         ),
@@ -936,6 +939,18 @@ mod tests {
                 "YouTube"
             )
             .contains("bot check")
+        );
+        // A temporary block, not a removed video.
+        assert!(
+            friendly_error(
+                "ERROR: [youtube] x: Video unavailable. This content isn't available, try again later.",
+                "YouTube Music"
+            )
+            .contains("rate-limiting")
+        );
+        assert_eq!(
+            friendly_error("ERROR: [youtube] x: Video unavailable", "YouTube"),
+            "Video unavailable or removed."
         );
         assert_eq!(
             friendly_error(

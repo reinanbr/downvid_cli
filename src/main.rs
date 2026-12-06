@@ -5,6 +5,20 @@
 //! scan a plain page), build the option list, then download with DownVid's
 //! own parallel downloader and let ffmpeg merge/convert.
 
+/// `println!` that ends the program quietly when the reader has gone away
+/// (`downvid music -s … --list | head`), like other command-line tools,
+/// instead of panicking on the broken pipe.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = writeln!(std::io::stdout(), $($arg)*)
+            && e.kind() == std::io::ErrorKind::BrokenPipe
+        {
+            std::process::exit(0);
+        }
+    }};
+}
+
 mod download;
 mod ffmpeg;
 mod hls;
@@ -16,15 +30,16 @@ mod net;
 mod scan;
 mod tools;
 mod ytdlp;
+mod ytmusic;
 
 use std::fs;
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::download::FileJob;
@@ -51,7 +66,8 @@ Spotify/Deezer/Apple Music tracks (matched to the same recording on YouTube Musi
 
 Videos are saved as MP4 in ~/Videos/DownVid; music links (YouTube Music, SoundCloud, Spotify, \
 Deezer, Apple Music) are saved as audio in ~/Music/DownVid, tagged with title, artist, album, year \
-and a square cover.
+and a square cover. No link? `downvid music -s \"song or artist\"` searches YouTube Music and \
+downloads the song you pick.
 
 Use DownVid only with content that is your own, public, or that you are authorized to download, \
 respecting each platform's terms of service and copyright.";
@@ -61,15 +77,15 @@ const EXAMPLES: &str = "Examples:
   downvid -q 720 https://www.youtube.com/watch?v=aqz-KE-bpKQ
   downvid -a --audio-format mp3 https://youtu.be/aqz-KE-bpKQ
   downvid -l https://x.com/user/status/123
-  downvid --playlist https://www.youtube.com/playlist?list=...";
+  downvid --playlist https://www.youtube.com/playlist?list=...
+  downvid music -s \"bank account instrumental\"";
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(
     name = "downvid",
     version = VERSION,
     about = ABOUT,
     long_about = LONG_ABOUT,
-    args_conflicts_with_subcommands = true,
     after_help = EXAMPLES
 )]
 struct Cli {
@@ -121,42 +137,86 @@ struct Cli {
     playlist: bool,
 
     /// Parallel connections per download (1–16).
-    #[arg(short, long, default_value_t = download::DEFAULT_CONNECTIONS, value_name = "N",
+    #[arg(short, long, global = true, default_value_t = download::DEFAULT_CONNECTIONS, value_name = "N",
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=16))]
     connections: usize,
 
     /// Use the cookies of a browser you are signed in with (passed to
     /// yt-dlp), for content that needs login: chrome, firefox, edge, brave…
-    #[arg(long, value_name = "BROWSER")]
+    #[arg(long, global = true, value_name = "BROWSER")]
     cookies_from_browser: Option<String>,
 
     /// Netscape cookies file (passed to yt-dlp).
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, global = true, value_name = "FILE")]
     cookies: Option<PathBuf>,
 
     /// yt-dlp to use instead of DownVid's managed copy.
-    #[arg(long = "yt-dlp", value_name = "PATH")]
+    #[arg(long = "yt-dlp", global = true, value_name = "PATH")]
     ytdlp: Option<PathBuf>,
 
     /// ffmpeg to use.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH")]
     ffmpeg: Option<PathBuf>,
 
     /// Do not check for yt-dlp updates (normally every 3 days).
-    #[arg(long)]
+    #[arg(long, global = true)]
     no_update: bool,
 
     /// No progress output.
-    #[arg(long)]
+    #[arg(long, global = true)]
     quiet: bool,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum Cmd {
+    /// Search YouTube Music and download the song you pick.
+    Music(MusicArgs),
     /// Show the tools DownVid uses (yt-dlp, ffmpeg, JavaScript runtime) and its folders.
     Tools,
     /// Update DownVid's yt-dlp now (installs it if missing).
     Update,
+}
+
+const MUSIC_EXAMPLES: &str = "Examples:
+  downvid music -s \"bank account instrumental\"
+  downvid music -s b lou bank account -n 5 --list
+  downvid music -s \"bank account instrumental\" --pick 1 --audio-format mp3";
+
+#[derive(Args, Debug, Clone)]
+#[command(after_help = MUSIC_EXAMPLES)]
+struct MusicArgs {
+    /// What to look for: song, artist, or both (quotes are optional).
+    #[arg(short, long, required = true, num_args = 1.., value_name = "QUERY")]
+    search: Vec<String>,
+
+    /// How many songs to list (1–100).
+    #[arg(short = 'n', long, default_value_t = 20, value_name = "N",
+          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=100))]
+    limit: usize,
+
+    /// Download song N of the list without asking.
+    #[arg(short, long, value_name = "N", conflicts_with = "list")]
+    pick: Option<usize>,
+
+    /// Only list the songs.
+    #[arg(short, long)]
+    list: bool,
+
+    /// Audio format.
+    #[arg(long, value_enum, value_name = "FORMAT", conflicts_with = "video")]
+    audio_format: Option<AudioChoice>,
+
+    /// Save the song's video instead of the audio.
+    #[arg(long)]
+    video: bool,
+
+    /// Folder for the file (default: ~/Music/DownVid, or ~/Videos/DownVid with --video).
+    #[arg(short = 'o', long, value_name = "DIR")]
+    output_dir: Option<PathBuf>,
+
+    /// Exact output file.
+    #[arg(short = 'O', long, value_name = "FILE")]
+    output: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
@@ -180,6 +240,7 @@ fn main() -> ExitCode {
         quiet: cli.quiet,
     };
     let result = match &cli.command {
+        Some(Cmd::Music(m)) => music_search(&cli, m, &opts),
         Some(Cmd::Tools) => show_tools(&opts).map(|_| ExitCode::SUCCESS),
         Some(Cmd::Update) => update(&opts).map(|_| ExitCode::SUCCESS),
         None => run(&cli, &opts),
@@ -197,15 +258,15 @@ fn managed_ytdlp() -> PathBuf {
 }
 
 fn show_tools(opts: &ToolOptions) -> Result<()> {
-    println!("downvid     {VERSION}");
+    out!("downvid     {VERSION}");
     let yt = opts
         .ytdlp
         .clone()
         .or_else(|| std::env::var_os("DOWNVID_YTDLP").map(PathBuf::from))
         .unwrap_or_else(managed_ytdlp);
     match tools::version_of(&yt) {
-        Some(v) => println!("yt-dlp      {v} ({})", yt.display()),
-        None => println!("yt-dlp      not installed yet (downloaded on the first link)"),
+        Some(v) => out!("yt-dlp      {v} ({})", yt.display()),
+        None => out!("yt-dlp      not installed yet (downloaded on the first link)"),
     }
     match tools::find_ffmpeg(opts) {
         Some(p) => {
@@ -218,14 +279,14 @@ fn show_tools(opts: &ToolOptions) -> Result<()> {
                 .next()
                 .unwrap_or("?")
                 .to_string();
-            println!("ffmpeg      {v} ({})", p.display());
+            out!("ffmpeg      {v} ({})", p.display());
         }
-        None => println!("ffmpeg      not found (downloaded on first need)"),
+        None => out!("ffmpeg      not found (downloaded on first need)"),
     }
-    println!("JavaScript  {}", tools::js_runtime_status());
-    println!("videos      {}", names::default_dir(false).display());
-    println!("music       {}", names::default_dir(true).display());
-    println!("data        {}", tools::data_dir().display());
+    out!("JavaScript  {}", tools::js_runtime_status());
+    out!("videos      {}", names::default_dir(false).display());
+    out!("music       {}", names::default_dir(true).display());
+    out!("data        {}", tools::data_dir().display());
     Ok(())
 }
 
@@ -234,19 +295,152 @@ fn update(opts: &ToolOptions) -> Result<()> {
         bail!("a pinned yt-dlp (--yt-dlp/DOWNVID_YTDLP) is not updated by DownVid");
     }
     let managed = managed_ytdlp();
+    let _lock = tools::install_lock()?; // not while another DownVid installs it
     if managed.is_file() {
         let out = tools::update_ytdlp(&managed, opts.quiet)?;
         if !out.is_empty() {
-            println!("{out}");
+            out!("{out}");
         }
     } else {
         tools::install_ytdlp(opts.quiet)?;
     }
-    println!(
+    out!(
         "yt-dlp {}",
         tools::version_of(&managed).unwrap_or_else(|| "?".into())
     );
     Ok(())
+}
+
+/// `downvid music -s QUERY`: lists songs from YouTube Music, asks which one
+/// (or takes --pick) and downloads it like a YouTube Music link: audio with
+/// tags and cover by default.
+fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode> {
+    let query = ytmusic::check_query(&m.search.join(" "))?;
+    let sp = spinner(
+        format!("Searching YouTube Music for \"{query}\"…"),
+        cli.quiet,
+    );
+    let tracks = ytmusic::search(&query, m.limit);
+    sp.finish_and_clear();
+    let tracks = tracks.context("YouTube Music search failed")?;
+    if tracks.is_empty() {
+        bail!("No songs found on YouTube Music for \"{query}\".");
+    }
+    print_tracks(&query, &tracks);
+    if m.list {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let n = match m.pick {
+        Some(n) if (1..=tracks.len()).contains(&n) => n,
+        Some(n) => bail!("--pick {n}: the list has {} songs", tracks.len()),
+        None => match ask_number(tracks.len())? {
+            Some(n) => n,
+            None => {
+                eprintln!("Nothing downloaded.");
+                return Ok(ExitCode::SUCCESS);
+            }
+        },
+    };
+    let track = &tracks[n - 1];
+    let l = link::parse(&track.url()).ok_or_else(|| anyhow!("invalid track link"))?;
+    // The rest is the normal download of a YouTube Music link.
+    let mut dl = cli.clone();
+    dl.command = None;
+    dl.urls.clear();
+    dl.input = None;
+    dl.audio = !m.video;
+    dl.video = m.video;
+    dl.audio_format = m.audio_format;
+    dl.output_dir = m.output_dir.clone();
+    dl.output = m.output.clone();
+    dl.pick = None;
+    dl.list = false;
+    dl.playlist = false;
+    process(&dl, opts, &l)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The numbered list, on standard output:
+///
+/// ```text
+///   12. Bank Account (Instrumental)
+///       B Lou · 2:22 · 2017 · Bank Account (single) · 18M plays
+/// ```
+fn print_tracks(query: &str, tracks: &[ytmusic::Track]) {
+    let n = tracks.len();
+    let plural = if n == 1 { "" } else { "s" };
+    out!("{n} song{plural} found on YouTube Music for \"{query}\":\n");
+    let w = n.to_string().len();
+    for (i, t) in tracks.iter().enumerate() {
+        out!("  {:>w$}. {}", i + 1, t.title);
+        out!("  {:w$}  {}", "", track_details(t));
+    }
+    out!();
+}
+
+/// Artist · duration · year · album (type) · plays · explicit.
+fn track_details(t: &ytmusic::Track) -> String {
+    let mut info = vec![if t.artists.is_empty() {
+        "Unknown artist".to_string()
+    } else {
+        t.artist()
+    }];
+    if t.duration > 0.0 {
+        info.push(human_duration(t.duration));
+    }
+    if !t.year.is_empty() {
+        info.push(t.year.clone());
+    }
+    if !t.album.is_empty() {
+        info.push(if t.release.is_empty() {
+            t.album.clone()
+        } else {
+            // "Album" → album, but "EP" stays EP.
+            let kind = if t.release.chars().all(|c| c.is_uppercase()) {
+                t.release.clone()
+            } else {
+                t.release.to_lowercase()
+            };
+            format!("{} ({kind})", t.album)
+        });
+    }
+    if !t.plays.is_empty() {
+        info.push(t.plays.clone());
+    }
+    if t.explicit {
+        info.push("explicit".into());
+    }
+    info.join(" · ")
+}
+
+/// Asks for a number of the list; None when the user cancels (Enter, q,
+/// end of input). Also reads a piped answer: `echo 3 | downvid music -s …`.
+fn ask_number(max: usize) -> Result<Option<usize>> {
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    loop {
+        eprint!("Download which song? [1-{max}, Enter to cancel]: ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            if interactive {
+                eprintln!();
+            }
+            return Ok(None);
+        }
+        let answer = line.trim();
+        if !interactive {
+            eprintln!("{answer}");
+        }
+        if answer.is_empty() || answer.eq_ignore_ascii_case("q") {
+            return Ok(None);
+        }
+        match answer.trim_start_matches('#').parse::<usize>() {
+            Ok(n) if (1..=max).contains(&n) => return Ok(Some(n)),
+            _ if interactive => eprintln!("Type a number from 1 to {max}."),
+            _ => bail!("\"{answer}\" is not a number from 1 to {max}"),
+        }
+    }
 }
 
 fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
@@ -549,9 +743,9 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
     }
 
     if cli.list {
-        println!("{title}");
+        out!("{title}");
         for (i, o) in options.iter().enumerate() {
-            println!(
+            out!(
                 "  [{:>2}] {:<34} {:<6} {:>10}",
                 i + 1,
                 o.label,
@@ -644,7 +838,7 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
     let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     if !std::io::stdout().is_terminal() {
         // Piped: the path alone, for scripts.
-        println!("{}", out.display());
+        out!("{}", out.display());
     }
     if !cli.quiet {
         eprintln!("✓ Saved {} ({})", out.display(), human_bytes(size));
@@ -863,17 +1057,19 @@ fn run_audio(
     let cover_path = parts.join("cover");
     let src = parts.join("src");
     let pb = bytes_bar(cli.quiet || o.source_hls);
-    let cover = std::thread::scope(|s| -> Result<Option<PathBuf>> {
-        let cover = s.spawn(|| -> Option<PathBuf> {
+    let cover = std::thread::scope(|s| -> Result<Result<Option<PathBuf>>> {
+        let cover = s.spawn(|| -> Result<Option<PathBuf>> {
             if meta.cover_url.is_empty() {
-                return None;
+                return Ok(None);
             }
-            match net::get_bytes(&meta.cover_url, &net::Headers::new(), 10 << 20) {
-                Ok((b, _)) if b.len() > 100 => {
-                    fs::write(&cover_path, b).ok().map(|_| cover_path.clone())
-                }
-                _ => None,
+            let (b, _) = net::retry(3, "cover", || {
+                net::get_bytes(&meta.cover_url, &net::Headers::new(), 10 << 20)
+            })?;
+            if b.len() <= 100 {
+                bail!("empty image");
             }
+            fs::write(&cover_path, b)?;
+            Ok(Some(cover_path.clone()))
         });
         if !o.source_hls {
             download::download_file(
@@ -887,9 +1083,16 @@ fn run_audio(
                 &pb,
             )?;
         }
-        Ok(cover.join().ok().flatten())
+        Ok(cover
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("cover thread failed"))))
     })?;
     pb.finish_and_clear();
+    // A missing cover does not stop the download, but is reported.
+    let cover = cover.unwrap_or_else(|e| {
+        eprintln!("warning: could not download the cover ({e:#}); saving without it");
+        None
+    });
 
     let input = if o.source_hls {
         o.url.clone()
