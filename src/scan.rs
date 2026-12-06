@@ -211,12 +211,11 @@ pub fn extract_page(doc: &str, base: &Url) -> PageInfo {
                     info.iframes.push(u.to_string());
                 }
             }
-            "link" => {
+            "link"
                 if get("rel").eq_ignore_ascii_case("preload")
-                    && get("as").eq_ignore_ascii_case("video")
-                {
-                    add(get("href"), &mut info);
-                }
+                    && get("as").eq_ignore_ascii_case("video") =>
+            {
+                add(get("href"), &mut info);
             }
             _ => {}
         }
@@ -505,7 +504,7 @@ fn resolve_hls(url: &str, h: &Headers) -> Result<Vec<DlOption>> {
             o
         })
         .collect();
-    out.sort_by(|a, b| b.height.cmp(&a.height));
+    out.sort_by_key(|o| std::cmp::Reverse(o.height));
     Ok(out)
 }
 
