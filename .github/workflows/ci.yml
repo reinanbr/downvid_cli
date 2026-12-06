@@ -66,8 +66,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # Downloads yt-dlp, a JavaScript runtime and ffmpeg when missing, as
-      # on a user's first run.
+      # on a user's first run. When YouTube refuses the CI machine, the
+      # tests are skipped with a warning (see tests/music_download.rs);
+      # DOWNVID_DEBUG shows yt-dlp's own messages in the log.
       - name: Network tests
+        env:
+          DOWNVID_DEBUG: "1"
         run: cargo test --release --locked -- --ignored --nocapture
 
   build:

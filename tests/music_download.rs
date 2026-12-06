@@ -5,6 +5,12 @@
 //!
 //! The first one is the project's first test: a YouTube Music song saved as
 //! M4A (original AAC stream) with tags and a square cover.
+//!
+//! YouTube refuses many datacenter IPs, CI machines included: a bot check,
+//! rate limiting, or "Video unavailable" for videos that exist. On CI (the
+//! `CI` variable is set) such a refusal skips the test with a warning
+//! annotation instead of failing it; any other failure still fails, and
+//! outside CI every failure counts.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,6 +51,33 @@ fn probe(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// True when the test must stop because YouTube refused this CI machine;
+/// prints a GitHub Actions warning naming the test and YouTube's answer.
+fn refused_on_ci(test: &str, ok: bool, stderr: &str) -> bool {
+    if ok || std::env::var_os("CI").is_none() {
+        return false;
+    }
+    let s = stderr.to_lowercase();
+    let refused = [
+        "bot check",
+        "not a bot",
+        "rate-limit",
+        "try again later",
+        "video unavailable",
+    ]
+    .iter()
+    .any(|m| s.contains(m));
+    if refused {
+        let reason = stderr
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("error:"))
+            .unwrap_or("YouTube refused the request");
+        println!("::warning title=Skipped {test}::YouTube refused this CI machine ({reason})");
+    }
+    refused
+}
+
 fn only_file(dir: &Path) -> PathBuf {
     let files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
@@ -70,6 +103,9 @@ fn youtube_music_song_as_tagged_m4a() {
         dir.to_str().unwrap(),
         "https://music.youtube.com/watch?v=dyVCd0MkCcw",
     ]);
+    if refused_on_ci("youtube_music_song_as_tagged_m4a", ok, &stderr) {
+        return;
+    }
     assert!(ok, "downvid failed:\n{stderr}");
 
     // Piped stdout carries the saved path, for scripts.
@@ -111,6 +147,9 @@ fn youtube_music_song_as_mp3() {
         dir.to_str().unwrap(),
         "https://music.youtube.com/watch?v=dyVCd0MkCcw",
     ]);
+    if refused_on_ci("youtube_music_song_as_mp3", ok, &stderr) {
+        return;
+    }
     assert!(ok, "downvid failed:\n{stderr}");
     let file = only_file(&dir);
     assert_eq!(file.extension().unwrap(), "mp3");
@@ -130,6 +169,9 @@ fn lists_video_options() {
         "--video",
         "https://music.youtube.com/watch?v=dyVCd0MkCcw",
     ]);
+    if refused_on_ci("lists_video_options", ok, &stderr) {
+        return;
+    }
     assert!(ok, "{stderr}");
     assert!(stdout.lines().count() > 2, "{stdout}");
     assert!(stdout.contains("p · "), "no resolutions in:\n{stdout}");
@@ -164,6 +206,9 @@ fn music_search_lists_songs_with_details() {
         "5",
         "--list",
     ]);
+    if refused_on_ci("music_search_lists_songs_with_details", ok, &stderr) {
+        return;
+    }
     assert!(ok, "{stderr}");
     assert!(stdout.contains("songs found on YouTube Music"), "{stdout}");
     let line = stdout
@@ -192,6 +237,9 @@ fn music_search_downloads_the_pick() {
         "-o",
         dir.to_str().unwrap(),
     ]);
+    if refused_on_ci("music_search_downloads_the_pick", ok, &stderr) {
+        return;
+    }
     assert!(ok, "downvid failed:\n{stderr}");
     let file = only_file(&dir);
     assert_eq!(
