@@ -24,18 +24,28 @@ $ downvid https://music.youtube.com/watch?v=dyVCd0MkCcw
 ✓ Saved /home/me/Music/DownVid/B Lou - Bank Account (Instrumental).m4a (2.3 MB)
 ```
 
-<p align="center">
-  <a href="https://github.com/reinanbr/downvid_cli/releases/latest/download/downvid-linux-x86_64.tar.gz"><b>⬇ Linux (x86_64)</b></a>
-  ·
-  <a href="https://github.com/reinanbr/downvid_cli/releases/latest/download/downvid-windows-x86_64.zip"><b>⬇ Windows (x86_64)</b></a>
-  ·
-  <a href="https://github.com/reinanbr/downvid_cli/releases/latest">all files of the latest release</a>
-</p>
+## Install
+
+**Linux** (x86_64 or ARM64, any distribution):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/reinanbr/downvid_cli/main/install.sh | sh
+```
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/reinanbr/downvid_cli/main/install.ps1 | iex
+```
+
+Then open a new terminal and run `downvid <link>`. Other ways to install
+(release files, from source) are under [Download](#download).
 
 ---
 
 ## Contents
 
+- [Install](#install)
 - [Download](#download)
 - [Using DownVid](#using-downvid)
 - [Features](#features)
@@ -59,6 +69,18 @@ $ downvid https://music.youtube.com/watch?v=dyVCd0MkCcw
 
 ## Download
 
+The [one-line installers](#install) download the latest release for your
+machine, check its SHA-256 against the release's `SHA256SUMS.txt` and
+install `downvid`:
+
+| | Linux (`install.sh`) | Windows (`install.ps1`) |
+|---|---|---|
+| Installs to | `~/.local/bin/downvid` | `%LOCALAPPDATA%\Programs\downvid\downvid.exe`, added to your user `PATH` (no admin rights needed) |
+| Another folder | `curl -fsSL …/install.sh \| sudo env DOWNVID_INSTALL_DIR=/usr/local/bin sh` | `$env:DOWNVID_INSTALL_DIR = 'D:\Tools'` before running it |
+| A given version | `curl -fsSL …/install.sh \| DOWNVID_VERSION=v0.1.0 sh` | `$env:DOWNVID_VERSION = 'v0.1.0'` before running it |
+| Update | run the same command again | run the same command again |
+| Uninstall | `rm ~/.local/bin/downvid; rm -rf ~/.local/share/downvid ~/.cache/downvid` | delete `%LOCALAPPDATA%\Programs\downvid` and `%LOCALAPPDATA%\downvid` |
+
 Every version is built by CI and published on the
 [Releases page](https://github.com/reinanbr/downvid_cli/releases/latest). The
 links below always point to the latest release:
@@ -67,9 +89,9 @@ links below always point to the latest release:
 |---|---|
 | [`downvid-linux-x86_64.tar.gz`](https://github.com/reinanbr/downvid_cli/releases/latest/download/downvid-linux-x86_64.tar.gz) | Linux on Intel/AMD PCs — static binary, any distribution |
 | [`downvid-linux-aarch64.tar.gz`](https://github.com/reinanbr/downvid_cli/releases/latest/download/downvid-linux-aarch64.tar.gz) | Linux on ARM (Raspberry Pi 4/5 with a 64-bit OS, ARM servers) |
-| [`downvid-windows-x86_64.zip`](https://github.com/reinanbr/downvid_cli/releases/latest/download/downvid-windows-x86_64.zip) | Windows 10/11 (64-bit) |
+| [`downvid-windows-x86_64.zip`](https://github.com/reinanbr/downvid_cli/releases/latest/download/downvid-windows-x86_64.zip) | Windows 10/11 (64-bit; Windows 11 on ARM runs it through x64 emulation) |
 
-**Linux**
+**By hand, Linux**:
 
 ```bash
 curl -L https://github.com/reinanbr/downvid_cli/releases/latest/download/downvid-linux-x86_64.tar.gz | tar xz
@@ -77,9 +99,9 @@ mkdir -p ~/.local/bin && mv downvid-linux-x86_64/downvid ~/.local/bin/
 downvid --version
 ```
 
-**Windows**: unzip `downvid-windows-x86_64.zip`, move `downvid.exe` to a
-folder on your `PATH` (or run it from the unzipped folder) and use it from
-PowerShell or the Command Prompt.
+**By hand, Windows**: unzip `downvid-windows-x86_64.zip`, move `downvid.exe`
+to a folder on your `PATH` (or run it from the unzipped folder) and use it
+from PowerShell or the Command Prompt.
 
 **From source** (Rust 1.88+): `cargo install --git https://github.com/reinanbr/downvid_cli`
 
@@ -381,7 +403,9 @@ cargo run --release -- -l https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV
   matching section of [`CHANGELOG.md`](CHANGELOG.md) (GitHub's generated
   notes when there is none). Tags with a suffix (`v1.0.0-beta.1`) become
   pre-releases. If the release was created on GitHub's site, the files are
-  attached to it and its notes are kept.
+  attached to it and its notes are kept. Then the one-line installers
+  install that release on Linux x86_64, Linux ARM64 and Windows and check
+  the version.
 
 Release steps: update `version` in `Cargo.toml` and `CHANGELOG.md`, commit,
 then either `git tag vX.Y.Z && git push origin vX.Y.Z`, or create a release
@@ -408,6 +432,8 @@ src/
 tests/
   music_download.rs   end-to-end tests (network ones ignored by default)
   fixtures/           yt-dlp JSON used by the unit tests
+install.sh           one-line installer for Linux
+install.ps1          one-line installer for Windows (PowerShell)
 scripts/changelog_section.sh   prints a CHANGELOG section (release notes)
 assets/brand/        logo (shared with the Android app)
 ```

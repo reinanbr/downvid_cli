@@ -42,10 +42,15 @@ All notable changes to this project are documented here. The format follows
   (`--cookies-from-browser`, `--cookies`).
 - Short error messages per platform (private, age-restricted, login
   required, rate-limited, geo-blocked, DRM…).
+- One-line installers: `install.sh` (Linux x86_64/aarch64, into
+  `~/.local/bin`) and `install.ps1` (Windows, into
+  `%LOCALAPPDATA%\Programs\downvid`, added to the user's `PATH`), both
+  checking the release's SHA-256 checksums.
 - CI: formatting, clippy and tests on Linux and Windows, a real download
-  test (the YouTube Music song that was the project's first test), and
-  release builds published to GitHub Releases with stable file names and
-  SHA-256 checksums.
+  test (the YouTube Music song that was the project's first test), release
+  builds published to GitHub Releases with stable file names and SHA-256
+  checksums, and an install test of each published release with the
+  one-line installers.
 
 [Unreleased]: https://github.com/reinanbr/downvid_cli/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/reinanbr/downvid_cli/releases/tag/v0.1.0
