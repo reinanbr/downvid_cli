@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 ### Added
 
 - Colored output, so each kind of information reads at a glance: titles in
@@ -96,6 +98,7 @@ All notable changes to this project are documented here. The format follows
   checksums, and an install test of each published release with the
   one-line installers.
 
-[Unreleased]: https://github.com/reinanbr/downvid_cli/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/reinanbr/downvid_cli/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/reinanbr/downvid_cli/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/reinanbr/downvid_cli/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/reinanbr/downvid_cli/releases/tag/v0.1.0

@@ -1,6 +1,6 @@
 [package]
 name = "downvid"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Command-line downloader for videos and music from public links (YouTube, YouTube Music, TikTok, X, Instagram, SoundCloud, Spotify/Deezer/Apple Music matches, plain MP4/HLS pages)"
