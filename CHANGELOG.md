@@ -6,11 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Changed
+## [0.2.0] - 2026-12-08
+
+### Added
 
 - `downvid music -s` downloads several songs at once: type `1, 3, 6` at the
   prompt (or `1 3 6`, ranges such as `2-5`), or pass `--pick 1,3,6`. Each
   song is downloaded in turn, and one that fails does not stop the others.
+
+### Changed
+
 - Music is saved in the current folder instead of `~/Music/DownVid`: music
   links (YouTube Music, SoundCloud, Spotify, Deezer, Apple Music), `-a` and
   `downvid music -s` (`-o DIR` still picks another folder; with
@@ -75,5 +80,6 @@ All notable changes to this project are documented here. The format follows
   checksums, and an install test of each published release with the
   one-line installers.
 
-[Unreleased]: https://github.com/reinanbr/downvid_cli/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/reinanbr/downvid_cli/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/reinanbr/downvid_cli/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/reinanbr/downvid_cli/releases/tag/v0.1.0
