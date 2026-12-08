@@ -150,6 +150,15 @@ Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film
 Audio files get the song's **title, artist, album, year, track number and a
 square cover** written into them, so music players show them properly.
 
+**Colors.** On a terminal the output is colored so each kind of information
+reads at a glance: titles in bold, DownVid's markers and numbers (`▶`, `[2/5]`,
+list numbers) in cyan, secondary details (years, plays, separators, hints)
+dimmed, `✓ Saved` in green, warnings in yellow and errors in red. The text is
+the same without colors: they are left out when the output goes to a pipe or
+a file, with [`NO_COLOR`](https://no-color.org) set or `TERM=dumb`;
+`--color always` keeps them (e.g. `| less -R`) and `--color never` turns them
+off.
+
 ### Search YouTube Music
 
 No link? Search for it: `downvid music -s` lists the songs YouTube Music
@@ -172,7 +181,7 @@ $ downvid music -s "account bank instrumental"
       B Lou · 2:22 · 2017 · Bank Account (single) · 18M plays
   …
 
-Download which songs? [1-20, several as 1,3,6; Enter to cancel]: 18
+? Download which songs? [1-20, several as 1,3,6; Enter to cancel]: 18
 ▶ B Lou - Bank Account (Instrumental)
   YouTube Music · 2:21 · M4A · AAC 130 kbps · original · 2.3 MB
   Bank Account (Instrumental) - Single · 2017 · track 1 (tags: itunes)
@@ -182,7 +191,8 @@ Download which songs? [1-20, several as 1,3,6; Enter to cancel]: 18
 Each song shows the **artist, duration, year, album (album, single or EP),
 play count** and whether it is **explicit**. Each chosen song is saved like
 any YouTube Music link: M4A with tags and cover. With several songs, each
-one shows `[2/3]` before it; one that fails does not stop the others.
+one shows `[2/3]` before it; one that fails does not stop the others, and
+a last line says how many were saved or failed.
 
 | Option | Does |
 |---|---|
@@ -246,7 +256,11 @@ yt-dlp now.
 - **HLS**: parallel segments, AES-128 decryption, byte-range segments, fMP4
   init sections, separate audio renditions.
 - **Batch**: several links, `--playlist`, links from a file or standard
-  input.
+  input; each item is numbered (`[2/5]`) and a summary says how many were
+  saved or failed.
+- **Readable output**: colors that separate titles, details, progress,
+  warnings and errors on any terminal theme, and plain text for pipes and
+  scripts (`--color`, `NO_COLOR`).
 - **Self-contained**: one static binary; yt-dlp, a JavaScript runtime and
   ffmpeg are fetched when needed and yt-dlp stays current on its own.
 
@@ -496,7 +510,8 @@ progress).
 
 ```
 src/
-  main.rs        CLI, pipeline (extract → options → download → ffmpeg), progress
+  main.rs        CLI, pipeline (extract → options → download → ffmpeg), output
+  ui.rs          terminal colors, progress bars and spinners, --help styles
   link.rs        link classification (platforms, music links)
   ytdlp.rs       yt-dlp runner, JSON → options, audio options, error messages
   music.rs       tags via iTunes/Deezer, music-service links, YouTube Music matching

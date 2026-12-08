@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
+console = { version = "0.16", default-features = false, features = ["ansi-parsing", "std"] }
 dirs = "6"
 indicatif = "0.18"
 regex = "1"

@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Colored output, so each kind of information reads at a glance: titles in
+  bold; markers and numbers (`▶`, `♪`, `[2/5]`, list numbers) in cyan;
+  secondary details (years, plays, estimated sizes, paths in parentheses,
+  hints) dimmed; `✓ Saved` in green, warnings in yellow, errors in red. The
+  song list, `-l`, `downvid tools`, the progress bars, the prompt and
+  `--help` use the same palette.
+- `--color auto|always|never`. Colors are left out when the output goes to a
+  pipe or a file, with `NO_COLOR` set or `TERM=dumb` (standard output and
+  standard error are decided separately); the text is the same without
+  them.
+- Downloads of several songs, links or playlist entries end with a summary
+  (`✓ 3 songs saved`, or how many failed), and each item is separated by a
+  blank line under its `[2/5]` counter.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

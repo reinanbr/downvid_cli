@@ -18,11 +18,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::ffmpeg::FFmpeg;
 use crate::net::{self, Headers};
+use crate::ui;
 use crate::ytdlp::YtDlp;
 
 const UPDATE_EVERY: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -160,17 +160,6 @@ fn user_path(p: &Path) -> Result<PathBuf> {
     bail!("{} not found", p.display())
 }
 
-fn spinner(msg: String, quiet: bool) -> ProgressBar {
-    if quiet {
-        return ProgressBar::hidden();
-    }
-    let pb = ProgressBar::new_spinner();
-    pb.set_style(ProgressStyle::with_template("{spinner} {msg}").unwrap());
-    pb.enable_steady_tick(Duration::from_millis(120));
-    pb.set_message(msg);
-    pb
-}
-
 /// Streams a URL into a file with a progress bar (tools are tens of MB).
 /// The file appears under `dst` only when complete (and, with `executable`,
 /// already runnable), so another process never runs a half-written tool.
@@ -184,17 +173,14 @@ fn fetch_to(url: &str, dst: &Path, what: &str, executable: bool, quiet: bool) ->
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
-    let pb = if quiet {
-        ProgressBar::hidden()
-    } else {
-        let pb = ProgressBar::new(len.unwrap_or(0));
-        pb.set_style(
-            ProgressStyle::with_template("  {msg} {bar:30} {binary_bytes}/{binary_total_bytes}")
-                .unwrap(),
-        );
-        pb.set_message(format!("Downloading {what}"));
-        pb
-    };
+    let pb = ui::bar(
+        quiet,
+        &format!(
+            "  {} {{bar}} {{binary_bytes:.bold}}/{{binary_total_bytes}}",
+            ui::ERR.label(format!("Downloading {what}"))
+        ),
+    );
+    pb.set_length(len.unwrap_or(0));
     let tmp = dst.with_extension(format!("{}.download", std::process::id()));
     let res = (|| -> Result<()> {
         let mut out = BufWriter::new(File::create(&tmp)?);
@@ -261,7 +247,7 @@ pub fn install_ytdlp(quiet: bool) -> Result<PathBuf> {
 
 /// `yt-dlp -U` on the managed copy (standalone builds update themselves).
 pub fn update_ytdlp(path: &Path, quiet: bool) -> Result<String> {
-    let sp = spinner("Updating yt-dlp…".into(), quiet);
+    let sp = ui::spinner("Updating yt-dlp…".into(), quiet);
     let out = Command::new(path)
         .args(["-U", "--update-to", "stable"])
         .stdin(Stdio::null())
@@ -324,7 +310,9 @@ pub fn ytdlp(opts: &ToolOptions, needs_js: bool) -> Result<YtDlp> {
                     && due()
                     && let Err(e) = update_ytdlp(&m, opts.quiet)
                 {
-                    eprintln!("warning: yt-dlp update failed (keeping the current version): {e}");
+                    ui::warning(format_args!(
+                        "yt-dlp update failed (keeping the current version): {e}"
+                    ));
                 }
                 (m, true)
             } else {
@@ -332,10 +320,10 @@ pub fn ytdlp(opts: &ToolOptions, needs_js: bool) -> Result<YtDlp> {
                     Ok(p) => (p, true),
                     Err(e) => match which("yt-dlp") {
                         Some(p) => {
-                            eprintln!(
-                                "warning: could not download yt-dlp ({e:#}); using {}",
+                            ui::warning(format_args!(
+                                "could not download yt-dlp ({e:#}); using {}",
                                 p.display()
-                            );
+                            ));
                             (p, false)
                         }
                         None => return Err(e.context("yt-dlp is required")),
@@ -370,9 +358,9 @@ pub fn ytdlp(opts: &ToolOptions, needs_js: bool) -> Result<YtDlp> {
                 args.push(rt);
             }
             Ok(None) => {} // Deno on the PATH: yt-dlp's default
-            Err(e) => eprintln!(
-                "warning: no JavaScript runtime for YouTube ({e:#}); some formats may be missing"
-            ),
+            Err(e) => ui::warning(format_args!(
+                "no JavaScript runtime for YouTube ({e:#}); some formats may be missing"
+            )),
         }
         // The solver script ships inside the standalone builds; this lets
         // yt-dlp fetch a newer one when YouTube changes.
@@ -504,11 +492,14 @@ pub fn install_ffmpeg(quiet: bool) -> Result<PathBuf> {
     fs::create_dir_all(&staging)?;
     let archive = staging.join(asset);
     if !quiet {
-        eprintln!("ffmpeg was not found; downloading a static build (once).");
+        eprintln!(
+            "{} ffmpeg was not found; downloading a static build (once).",
+            ui::ERR.accent("↓")
+        );
     }
     let res = (|| -> Result<()> {
         fetch_to(&url, &archive, "ffmpeg", false, quiet)?;
-        let sp = spinner("Unpacking ffmpeg…".into(), quiet);
+        let sp = ui::step_spinner("Unpacking ffmpeg…".into(), quiet);
         let res = unpack_ffmpeg(&archive, &staging);
         sp.finish_and_clear();
         let _ = fs::remove_file(&archive);

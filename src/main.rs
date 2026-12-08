@@ -29,6 +29,7 @@ mod names;
 mod net;
 mod scan;
 mod tools;
+mod ui;
 mod ytdlp;
 mod ytmusic;
 
@@ -36,11 +37,9 @@ use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use indicatif::{ProgressBar, ProgressStyle};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use crate::download::FileJob;
 use crate::ffmpeg::AudioSpec;
@@ -48,6 +47,7 @@ use crate::link::{Platform, SharedLink};
 use crate::model::{AudioFormat, AudioQuality, DlOption, Kind, human_bytes, human_duration};
 use crate::music::Meta;
 use crate::tools::ToolOptions;
+use crate::ui::{ERR, OUT};
 use crate::ytdlp::{ExtractError, Info, YtDlp};
 
 /// The release version (set by CI from the tag), else Cargo's.
@@ -73,13 +73,14 @@ downloads the songs you pick (one, or several such as 1,3,6) into the current fo
 Use DownVid only with content that is your own, public, or that you are authorized to download, \
 respecting each platform's terms of service and copyright.";
 
-const EXAMPLES: &str = "Examples:
-  downvid https://music.youtube.com/watch?v=dyVCd0MkCcw
-  downvid -q 720 https://www.youtube.com/watch?v=aqz-KE-bpKQ
-  downvid -a --audio-format mp3 https://youtu.be/aqz-KE-bpKQ
-  downvid -l https://x.com/user/status/123
-  downvid --playlist https://www.youtube.com/playlist?list=...
-  downvid music -s \"bank account instrumental\"";
+const EXAMPLES: &[&str] = &[
+    "downvid https://music.youtube.com/watch?v=dyVCd0MkCcw",
+    "downvid -q 720 https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+    "downvid -a --audio-format mp3 https://youtu.be/aqz-KE-bpKQ",
+    "downvid -l https://x.com/user/status/123",
+    "downvid --playlist https://www.youtube.com/playlist?list=...",
+    "downvid music -s \"bank account instrumental\"",
+];
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -87,7 +88,8 @@ const EXAMPLES: &str = "Examples:
     version = VERSION,
     about = ABOUT,
     long_about = LONG_ABOUT,
-    after_help = EXAMPLES
+    after_help = ui::help_examples(EXAMPLES),
+    styles = ui::help_styles()
 )]
 struct Cli {
     #[command(subcommand)]
@@ -167,6 +169,11 @@ struct Cli {
     /// No progress output.
     #[arg(long, global = true)]
     quiet: bool,
+
+    /// Colors: auto (only on a terminal, and not with NO_COLOR set),
+    /// always or never.
+    #[arg(long, global = true, value_enum, default_value_t, value_name = "WHEN")]
+    color: ui::ColorWhen,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -179,14 +186,15 @@ enum Cmd {
     Update,
 }
 
-const MUSIC_EXAMPLES: &str = "Examples:
-  downvid music -s \"bank account instrumental\"
-  downvid music -s b lou bank account -n 5 --list
-  downvid music -s \"bank account instrumental\" --pick 1 --audio-format mp3
-  downvid music -s \"b lou\" --pick 1,3,6";
+const MUSIC_EXAMPLES: &[&str] = &[
+    "downvid music -s \"bank account instrumental\"",
+    "downvid music -s b lou bank account -n 5 --list",
+    "downvid music -s \"bank account instrumental\" --pick 1 --audio-format mp3",
+    "downvid music -s \"b lou\" --pick 1,3,6",
+];
 
 #[derive(Args, Debug, Clone)]
-#[command(after_help = MUSIC_EXAMPLES)]
+#[command(after_help = ui::help_examples(MUSIC_EXAMPLES))]
 struct MusicArgs {
     /// What to look for: song, artist, or both (quotes are optional).
     #[arg(short, long, required = true, num_args = 1.., value_name = "QUERY")]
@@ -234,7 +242,12 @@ enum AudioChoice {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // --color is read first so that clap's help and errors follow it too.
+    let color = ui::color_from_args(std::env::args_os());
+    ui::init(color);
+    let command = || Cli::command().color(color.into());
+    let cli = Cli::from_arg_matches(&command().get_matches())
+        .unwrap_or_else(|e| e.format(&mut command()).exit());
     let opts = ToolOptions {
         ytdlp: cli.ytdlp.clone(),
         ffmpeg: cli.ffmpeg.clone(),
@@ -253,7 +266,7 @@ fn main() -> ExitCode {
         None => run(&cli, &opts),
     };
     result.unwrap_or_else(|e| {
-        eprintln!("error: {e:#}");
+        ui::error(format_args!("{e:#}"));
         ExitCode::FAILURE
     })
 }
@@ -264,16 +277,35 @@ fn managed_ytdlp() -> PathBuf {
         .join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
 }
 
+/// One `downvid tools` line: the name, the value in bold (in yellow when
+/// `ok` is false: missing) and its details, dimmed, in parentheses.
+fn tool_line(name: &str, value: &str, details: Option<&str>, ok: bool) {
+    let value = if ok {
+        OUT.bold(value).to_string()
+    } else {
+        OUT.warn(value).to_string()
+    };
+    let details = details
+        .map(|d| OUT.dim(format!(" ({d})")).to_string())
+        .unwrap_or_default();
+    out!("{} {value}{details}", OUT.label(format!("{name:<11}")));
+}
+
 fn show_tools(opts: &ToolOptions) -> Result<()> {
-    out!("downvid     {VERSION}");
+    tool_line("downvid", VERSION, None, true);
     let yt = opts
         .ytdlp
         .clone()
         .or_else(|| std::env::var_os("DOWNVID_YTDLP").map(PathBuf::from))
         .unwrap_or_else(managed_ytdlp);
     match tools::version_of(&yt) {
-        Some(v) => out!("yt-dlp      {v} ({})", yt.display()),
-        None => out!("yt-dlp      not installed yet (downloaded on the first link)"),
+        Some(v) => tool_line("yt-dlp", &v, Some(&yt.display().to_string()), true),
+        None => tool_line(
+            "yt-dlp",
+            "not installed yet",
+            Some("downloaded on the first link"),
+            false,
+        ),
     }
     match tools::find_ffmpeg(opts) {
         Some(p) => {
@@ -286,15 +318,27 @@ fn show_tools(opts: &ToolOptions) -> Result<()> {
                 .next()
                 .unwrap_or("?")
                 .to_string();
-            out!("ffmpeg      {v} ({})", p.display());
+            tool_line("ffmpeg", &v, Some(&p.display().to_string()), true);
         }
-        None => out!("ffmpeg      not found (downloaded on first need)"),
+        None => tool_line(
+            "ffmpeg",
+            "not found",
+            Some("downloaded on first need"),
+            false,
+        ),
     }
-    out!("JavaScript  {}", tools::js_runtime_status());
-    out!("videos      {}", names::video_dir().display());
-    out!("music       the current folder");
-    out!("unfinished  {}", names::parts_root().display());
-    out!("data        {}", tools::data_dir().display());
+    // "deno (path)", or "none yet (why)": the runtime names have no " (".
+    let js = tools::js_runtime_status();
+    let (rt, details) = match js.split_once(" (") {
+        Some((rt, d)) => (rt, Some(d.strip_suffix(')').unwrap_or(d))),
+        None => (js.as_str(), None),
+    };
+    tool_line("JavaScript", rt, details, !rt.starts_with("none"));
+    let folder = |name: &str, p: PathBuf| tool_line(name, &p.display().to_string(), None, true);
+    folder("videos", names::video_dir());
+    tool_line("music", "the current folder", None, true);
+    folder("unfinished", names::parts_root());
+    folder("data", tools::data_dir());
     Ok(())
 }
 
@@ -313,8 +357,9 @@ fn update(opts: &ToolOptions) -> Result<()> {
         tools::install_ytdlp(opts.quiet)?;
     }
     out!(
-        "yt-dlp {}",
-        tools::version_of(&managed).unwrap_or_else(|| "?".into())
+        "{} yt-dlp {}",
+        OUT.ok("✓"),
+        OUT.bold(tools::version_of(&managed).unwrap_or_else(|| "?".into()))
     );
     Ok(())
 }
@@ -325,7 +370,7 @@ fn update(opts: &ToolOptions) -> Result<()> {
 /// default.
 fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode> {
     let query = ytmusic::check_query(&m.search.join(" "))?;
-    let sp = spinner(
+    let sp = ui::spinner(
         format!("Searching YouTube Music for \"{query}\"…"),
         cli.quiet,
     );
@@ -343,7 +388,7 @@ fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode
         match ask_selection(tracks.len())? {
             Some(p) => p,
             None => {
-                eprintln!("Nothing downloaded.");
+                eprintln!("{}", ERR.dim("Nothing downloaded."));
                 return Ok(ExitCode::SUCCESS);
             }
         }
@@ -377,18 +422,18 @@ fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode
     for (i, &n) in picks.iter().enumerate() {
         let track = &tracks[n - 1];
         if total > 1 && !cli.quiet {
-            eprintln!("[{}/{total}] {}. {}", i + 1, n, track.title);
+            batch_item(i, total, &format!("{n}. {}", track.title));
         }
         let res = link::parse(&track.url())
             .ok_or_else(|| anyhow!("invalid track link"))
             .and_then(|l| process(&dl, opts, &l));
         if let Err(e) = res {
             failed += 1;
-            eprintln!("error: {e:#}");
+            ui::error(format_args!("{e:#}"));
         }
     }
-    if failed > 0 && total > 1 {
-        eprintln!("{failed} of {total} songs failed");
+    if total > 1 {
+        batch_summary(total, failed, "song", cli.quiet);
     }
     Ok(if failed == 0 {
         ExitCode::SUCCESS
@@ -397,19 +442,61 @@ fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode
     })
 }
 
+/// `[2/5] …`: the start of one item of several, after a blank line that
+/// keeps each item's lines together.
+fn batch_item(i: usize, total: usize, what: &str) {
+    if i > 0 {
+        eprintln!();
+    }
+    eprintln!(
+        "{} {}",
+        ERR.accent(format!("[{}/{total}]", i + 1)),
+        ERR.dim(what)
+    );
+}
+
+/// The end of several downloads: all saved, or how many failed.
+fn batch_summary(total: usize, failed: usize, what: &str, quiet: bool) {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if failed > 0 {
+        eprintln!();
+        eprintln!(
+            "{}",
+            ERR.error(format!("✗ {failed} of {total} {what}s failed"))
+        );
+    } else if !quiet {
+        eprintln!();
+        eprintln!(
+            "{} {}",
+            ERR.ok("✓"),
+            ERR.bold(format!("{total} {what}{} saved", plural(total)))
+        );
+    }
+}
+
 /// The numbered list, on standard output:
 ///
 /// ```text
 ///   12. Bank Account (Instrumental)
 ///       B Lou · 2:22 · 2017 · Bank Account (single) · 18M plays
 /// ```
+///
+/// The title stands out, the artist follows, the rest is dimmed.
 fn print_tracks(query: &str, tracks: &[ytmusic::Track]) {
     let n = tracks.len();
     let plural = if n == 1 { "" } else { "s" };
-    out!("{n} song{plural} found on YouTube Music for \"{query}\":\n");
+    out!(
+        "{} found on YouTube Music for {}:\n",
+        OUT.bold(format!("{n} song{plural}")),
+        OUT.label(format!("\"{query}\""))
+    );
     let w = n.to_string().len();
     for (i, t) in tracks.iter().enumerate() {
-        out!("  {:>w$}. {}", i + 1, t.title);
+        out!(
+            "  {} {}",
+            OUT.accent(format!("{:>w$}.", i + 1)),
+            OUT.bold(&t.title)
+        );
         out!("  {:w$}  {}", "", track_details(t));
     }
     out!();
@@ -418,18 +505,19 @@ fn print_tracks(query: &str, tracks: &[ytmusic::Track]) {
 /// Artist · duration · year · album (type) · plays · explicit.
 fn track_details(t: &ytmusic::Track) -> String {
     let mut info = vec![if t.artists.is_empty() {
-        "Unknown artist".to_string()
+        OUT.dim("Unknown artist").to_string()
     } else {
         t.artist()
     }];
+    let mut dim = |s: String| info.push(OUT.dim(s).to_string());
     if t.duration > 0.0 {
-        info.push(human_duration(t.duration));
+        dim(human_duration(t.duration));
     }
     if !t.year.is_empty() {
-        info.push(t.year.clone());
+        dim(t.year.clone());
     }
     if !t.album.is_empty() {
-        info.push(if t.release.is_empty() {
+        dim(if t.release.is_empty() {
             t.album.clone()
         } else {
             // "Album" → album, but "EP" stays EP.
@@ -442,12 +530,12 @@ fn track_details(t: &ytmusic::Track) -> String {
         });
     }
     if !t.plays.is_empty() {
-        info.push(t.plays.clone());
+        dim(t.plays.clone());
     }
     if t.explicit {
-        info.push("explicit".into());
+        info.push(OUT.warn("explicit").to_string());
     }
-    info.join(" · ")
+    OUT.join(info)
 }
 
 /// Asks for the songs to download, one number or several (`1, 3, 6`); None
@@ -457,7 +545,12 @@ fn ask_selection(max: usize) -> Result<Option<Vec<usize>>> {
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
     loop {
-        eprint!("Download which songs? [1-{max}, several as 1,3,6; Enter to cancel]: ");
+        eprint!(
+            "{} {} {} ",
+            ERR.accent("?"),
+            ERR.bold("Download which songs?"),
+            ERR.dim(format!("[1-{max}, several as 1,3,6; Enter to cancel]:"))
+        );
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         if stdin.lock().read_line(&mut line)? == 0 {
@@ -475,9 +568,13 @@ fn ask_selection(max: usize) -> Result<Option<Vec<usize>>> {
         }
         match parse_selection(answer, max) {
             Ok(p) => return Ok(Some(p)),
-            Err(e) if interactive => {
-                eprintln!("{e}. Type numbers from 1 to {max}, such as 1,3,6 or 2-5.")
-            }
+            Err(e) if interactive => eprintln!(
+                "{} {}",
+                ERR.warn(format!("{e}.")),
+                ERR.dim(format!(
+                    "Type numbers from 1 to {max}, such as 1,3,6 or 2-5."
+                ))
+            ),
             Err(e) => bail!("{e}"),
         }
     }
@@ -541,7 +638,10 @@ fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
     }
 
     let mut failed = 0;
-    for text in &inputs {
+    for (i, text) in inputs.iter().enumerate() {
+        if inputs.len() > 1 && !cli.quiet {
+            batch_item(i, inputs.len(), text);
+        }
         let res = link::parse(text)
             .ok_or_else(|| anyhow!("no link found in \"{text}\""))
             .and_then(|l| {
@@ -553,11 +653,11 @@ fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
             });
         if let Err(e) = res {
             failed += 1;
-            eprintln!("error: {e:#}");
+            ui::error(format_args!("{e:#}"));
         }
     }
-    if failed > 0 && inputs.len() > 1 {
-        eprintln!("{failed} of {} links failed", inputs.len());
+    if inputs.len() > 1 {
+        batch_summary(inputs.len(), failed, "link", cli.quiet);
     }
     Ok(if failed == 0 {
         ExitCode::SUCCESS
@@ -569,7 +669,7 @@ fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
 /// Lists a playlist's entries (flat, fast) and downloads each one.
 fn run_playlist(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
     let yt = tools::ytdlp(opts, needs_js(l))?;
-    let sp = spinner(
+    let sp = ui::spinner(
         format!("Reading the playlist ({})…", l.source_label()),
         cli.quiet,
     );
@@ -595,18 +695,35 @@ fn run_playlist(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
         return process(cli, opts, l);
     }
     let title = v["title"].as_str().unwrap_or("Playlist");
-    eprintln!("{title}: {} entries", entries.len());
+    if !cli.quiet {
+        eprintln!(
+            "{} {} {}\n",
+            ERR.accent("≡"),
+            ERR.bold(title),
+            ERR.dim(format!("· {} entries", entries.len()))
+        );
+    }
     let mut failed = 0;
     for (i, u) in entries.iter().enumerate() {
-        eprintln!("[{}/{}]", i + 1, entries.len());
+        if !cli.quiet {
+            batch_item(i, entries.len(), u);
+        }
         let Some(el) = link::parse(u) else { continue };
         if let Err(e) = process(cli, opts, &el) {
             failed += 1;
-            eprintln!("error: {e:#}");
+            ui::error(format_args!("{e:#}"));
         }
     }
     if failed > 0 {
+        eprintln!();
         bail!("{failed} of {} playlist entries failed", entries.len());
+    }
+    if !cli.quiet {
+        eprintln!(
+            "\n{} {}",
+            ERR.ok("✓"),
+            ERR.bold(format!("{} playlist entries saved", entries.len()))
+        );
     }
     Ok(())
 }
@@ -632,23 +749,12 @@ enum Source {
     Scan(scan::ScanResult),
 }
 
-fn spinner(msg: String, quiet: bool) -> ProgressBar {
-    if quiet {
-        return ProgressBar::hidden();
-    }
-    let pb = ProgressBar::new_spinner();
-    pb.set_style(ProgressStyle::with_template("{spinner} {msg}").unwrap());
-    pb.enable_steady_tick(Duration::from_millis(120));
-    pb.set_message(msg);
-    pb
-}
-
 fn extract(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<Source> {
     let yt = tools::ytdlp(opts, needs_js(l))?;
     if l.is_music_service() {
         return music_link(cli, &yt, l);
     }
-    let sp = spinner(
+    let sp = ui::spinner(
         format!("Reading the link ({})…", l.source_label()),
         cli.quiet,
     );
@@ -699,7 +805,7 @@ fn extract(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<Source> {
 /// Spotify/Deezer/Apple Music: read the track, search YouTube Music and take
 /// the first candidate whose duration matches (±5 s).
 fn music_link(cli: &Cli, yt: &YtDlp, l: &SharedLink) -> Result<Source> {
-    let sp = spinner(
+    let sp = ui::spinner(
         format!("Reading the track on {}…", l.platform.label()),
         cli.quiet,
     );
@@ -708,13 +814,17 @@ fn music_link(cli: &Cli, yt: &YtDlp, l: &SharedLink) -> Result<Source> {
     let meta = meta?;
     if !cli.quiet {
         eprintln!(
-            "♪ {} ({}, {})",
-            meta.file_name(),
-            l.platform.label(),
-            human_duration(meta.duration)
+            "{} {} {}",
+            ERR.accent("♪"),
+            ERR.bold(meta.file_name()),
+            ERR.dim(format!(
+                "({}, {})",
+                l.platform.label(),
+                human_duration(meta.duration)
+            ))
         );
     }
-    let sp = spinner(
+    let sp = ui::spinner(
         "Looking for the same track on YouTube Music…".into(),
         cli.quiet,
     );
@@ -814,14 +924,15 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
     }
 
     if cli.list {
-        out!("{title}");
+        out!("{}", OUT.bold(&title));
         for (i, o) in options.iter().enumerate() {
+            // Padded before painting: the colors take no room on screen.
             out!(
-                "  [{:>2}] {:<34} {:<6} {:>10}",
-                i + 1,
+                "  {} {:<34} {} {}",
+                OUT.accent(format!("[{:>2}]", i + 1)),
                 o.label,
-                o.kind.name(),
-                o.size_label()
+                OUT.dim(format!("{:<6}", o.kind.name())),
+                size_cell(o, 10)
             );
         }
         return Ok(());
@@ -832,7 +943,7 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
     // Tags for audio: the catalogs (iTunes/Deezer) are asked before the
     // download starts.
     let meta = if opt.kind == Kind::Audio {
-        let sp = spinner("Finding the song's metadata…".into(), cli.quiet);
+        let sp = ui::spinner("Finding the song's metadata…".into(), cli.quiet);
         let m = match &source {
             Source::Ytdlp { info, link_meta } => music::resolve(
                 &ytdlp::music_basic(info, l.prefers_audio()),
@@ -889,7 +1000,7 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
     let parts = names::parts_dir(&out);
     match (opt.kind, &ff) {
         (Kind::Mp4, _) => {
-            let pb = bytes_bar(cli.quiet);
+            let pb = ui::bytes_bar(cli.quiet);
             let file = parts.join("file");
             download::download_file(
                 &FileJob {
@@ -917,23 +1028,53 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
         out!("{}", out.display());
     }
     if !cli.quiet {
-        eprintln!("✓ Saved {} ({})", out.display(), human_bytes(size));
+        eprintln!(
+            "{} {} {}",
+            ERR.ok("✓ Saved"),
+            ERR.bold(out.display()),
+            ERR.dim(format!("({})", human_bytes(size)))
+        );
     }
     Ok(())
 }
 
+/// An option's size, right-aligned in `w` columns: exact sizes plain,
+/// estimates (`~`) and unknown sizes (`?`) dimmed.
+fn size_cell(o: &DlOption, w: usize) -> String {
+    let s = format!("{:>w$}", o.size_label());
+    if o.size_exact {
+        s
+    } else {
+        OUT.dim(s).to_string()
+    }
+}
+
+/// What is about to be downloaded, on standard error:
+///
+/// ```text
+/// ▶ B Lou - Bank Account (Instrumental)
+///   YouTube Music · 2:21 · M4A · AAC 130 kbps · original · 2.3 MB
+///   Bank Account (Instrumental) - Single · 2017 · track 1 (tags: itunes)
+/// ```
+///
+/// The name stands out; the source leads the details; the tags, written
+/// into the file, are dimmed.
 fn print_header(l: &SharedLink, opt: &DlOption, title: &str, meta: Option<&Meta>) {
     let shown = meta
         .map(|m| m.file_name())
         .unwrap_or_else(|| title.to_string());
-    eprintln!("▶ {shown}");
-    let mut line = vec![l.source_label()];
+    eprintln!("{} {}", ERR.accent("▶"), ERR.bold(shown));
+    let mut line = vec![ERR.label(l.source_label()).to_string()];
     if opt.duration > 0.0 {
         line.push(human_duration(opt.duration));
     }
     line.push(opt.label.clone());
-    line.push(opt.size_label());
-    eprintln!("  {}", line.join(" · "));
+    line.push(if opt.size_exact {
+        opt.size_label()
+    } else {
+        ERR.dim(opt.size_label()).to_string()
+    });
+    eprintln!("  {}", ERR.join(line));
     if let Some(m) = meta {
         let mut tags = Vec::new();
         if !m.album.is_empty() {
@@ -946,7 +1087,10 @@ fn print_header(l: &SharedLink, opt: &DlOption, title: &str, meta: Option<&Meta>
             tags.push(format!("track {}", m.track));
         }
         if !tags.is_empty() {
-            eprintln!("  {} (tags: {})", tags.join(" · "), m.source);
+            eprintln!(
+                "  {}",
+                ERR.dim(format!("{} (tags: {})", tags.join(" · "), m.source))
+            );
         }
     }
 }
@@ -997,36 +1141,6 @@ fn pick_quality(options: &[DlOption], quality: &str) -> Result<DlOption> {
     })
 }
 
-fn bytes_bar(quiet: bool) -> ProgressBar {
-    if quiet {
-        return ProgressBar::hidden();
-    }
-    let pb = ProgressBar::new(0);
-    pb.set_style(
-        ProgressStyle::with_template(
-            "  {bar:32.cyan/blue} {percent:>3}% {binary_bytes:>9}/{binary_total_bytes:<9} {binary_bytes_per_sec:>11} ETA {eta}",
-        )
-        .unwrap()
-        .progress_chars("━━─"),
-    );
-    pb.enable_steady_tick(Duration::from_millis(200));
-    pb
-}
-
-fn step_bar(quiet: bool, template: &str) -> ProgressBar {
-    if quiet {
-        return ProgressBar::hidden();
-    }
-    let pb = ProgressBar::new(0);
-    pb.set_style(
-        ProgressStyle::with_template(template)
-            .unwrap()
-            .progress_chars("━━─"),
-    );
-    pb.enable_steady_tick(Duration::from_millis(200));
-    pb
-}
-
 /// Moves a finished file from the parts folder (in the cache) into place.
 fn finish_into(tmp_out: &Path, out: &Path) -> Result<()> {
     if fs::rename(tmp_out, out).is_ok() {
@@ -1050,7 +1164,7 @@ fn run_merge(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &P
     fs::create_dir_all(parts)?;
     let video = parts.join("video");
     let audio = parts.join("audio");
-    let pb = bytes_bar(cli.quiet);
+    let pb = ui::bytes_bar(cli.quiet);
     // Both inputs download at the same time, sharing the connections.
     let conns = if o.audio_url.is_some() {
         cli.connections.div_ceil(2)
@@ -1089,7 +1203,7 @@ fn run_merge(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &P
         Ok(())
     })?;
     pb.finish_and_clear();
-    let sp = spinner("Merging video and audio…".into(), cli.quiet);
+    let sp = ui::step_spinner("Merging video and audio…".into(), cli.quiet);
     let tmp_out = parts.join("out.mp4");
     let inputs: Vec<&Path> = if o.audio_url.is_some() {
         vec![&video, &audio]
@@ -1103,9 +1217,12 @@ fn run_merge(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &P
 }
 
 fn run_hls(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Path) -> Result<()> {
-    let pb = step_bar(
+    let pb = ui::bar(
         cli.quiet,
-        "  {bar:32.cyan/blue} {pos}/{len} segments {per_sec:>12} ETA {eta}",
+        &format!(
+            "  {{bar}} {{pos:.bold}}/{{len}} segments {{per_sec:>12.green}} {} {{eta}}",
+            ERR.dim("ETA")
+        ),
     );
     let fetched = hls::download(
         &o.url,
@@ -1116,7 +1233,7 @@ fn run_hls(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Pat
         &pb,
     )?;
     pb.finish_and_clear();
-    let sp = spinner("Copying into MP4…".into(), cli.quiet);
+    let sp = ui::step_spinner("Copying into MP4…".into(), cli.quiet);
     let tmp_out = parts.join("out.mp4");
     let mut inputs: Vec<&Path> = vec![&fetched.video];
     if let Some(a) = &fetched.audio {
@@ -1142,7 +1259,7 @@ fn run_audio(
     fs::create_dir_all(parts)?;
     let cover_path = parts.join("cover");
     let src = parts.join("src");
-    let pb = bytes_bar(cli.quiet || o.source_hls);
+    let pb = ui::bytes_bar(cli.quiet || o.source_hls);
     let cover = std::thread::scope(|s| -> Result<Result<Option<PathBuf>>> {
         let cover = s.spawn(|| -> Result<Option<PathBuf>> {
             if meta.cover_url.is_empty() {
@@ -1176,7 +1293,9 @@ fn run_audio(
     pb.finish_and_clear();
     // A missing cover does not stop the download, but is reported.
     let cover = cover.unwrap_or_else(|e| {
-        eprintln!("warning: could not download the cover ({e:#}); saving without it");
+        ui::warning(format_args!(
+            "could not download the cover ({e:#}); saving without it"
+        ));
         None
     });
 
@@ -1213,9 +1332,9 @@ fn run_audio(
     } else {
         "Converting"
     };
-    let cb = step_bar(
+    let cb = ui::bar(
         cli.quiet,
-        &format!("  {label} {{bar:32.cyan/blue}} {{percent:>3}}%"),
+        &format!("  {} {{bar}} {{percent:>3.bold}}%", ERR.label(label)),
     );
     cb.set_length(1000);
     let tmp_out = parts.join(format!("out.{}", spec.format.ext()));
