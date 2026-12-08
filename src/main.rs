@@ -65,8 +65,9 @@ TikTok, X/Twitter, Instagram, Facebook, SoundCloud, pages with MP4/HLS players, 
 Spotify/Deezer/Apple Music tracks (matched to the same recording on YouTube Music).
 
 Videos are saved as MP4 in ~/Videos/DownVid; music links (YouTube Music, SoundCloud, Spotify, \
-Deezer, Apple Music) are saved as audio in ~/Music/DownVid, tagged with title, artist, album, year \
-and a square cover. No link? `downvid music -s \"song or artist\"` searches YouTube Music and \
+Deezer, Apple Music) and other audio are saved in the current folder, tagged with title, artist, \
+album, year and a square cover. Unfinished downloads wait in DownVid's cache folder, never next \
+to your files. No link? `downvid music -s \"song or artist\"` searches YouTube Music and \
 downloads the songs you pick (one, or several such as 1,3,6) into the current folder.
 
 Use DownVid only with content that is your own, public, or that you are authorized to download, \
@@ -124,7 +125,8 @@ struct Cli {
     #[arg(short, long)]
     list: bool,
 
-    /// Folder for the files (default: ~/Videos/DownVid or ~/Music/DownVid).
+    /// Folder for the files (default: ~/Videos/DownVid for videos, the
+    /// current folder for music).
     #[arg(short = 'o', long, value_name = "DIR")]
     output_dir: Option<PathBuf>,
 
@@ -241,6 +243,9 @@ fn main() -> ExitCode {
         no_update: cli.no_update,
         quiet: cli.quiet,
     };
+    if !matches!(cli.command, Some(Cmd::Tools | Cmd::Update)) {
+        names::prune_parts();
+    }
     let result = match &cli.command {
         Some(Cmd::Music(m)) => music_search(&cli, m, &opts),
         Some(Cmd::Tools) => show_tools(&opts).map(|_| ExitCode::SUCCESS),
@@ -286,8 +291,9 @@ fn show_tools(opts: &ToolOptions) -> Result<()> {
         None => out!("ffmpeg      not found (downloaded on first need)"),
     }
     out!("JavaScript  {}", tools::js_runtime_status());
-    out!("videos      {}", names::default_dir(false).display());
-    out!("music       {}", names::default_dir(true).display());
+    out!("videos      {}", names::video_dir().display());
+    out!("music       the current folder");
+    out!("unfinished  {}", names::parts_root().display());
     out!("data        {}", tools::data_dir().display());
     Ok(())
 }
@@ -857,10 +863,12 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
     let out = match &cli.output {
         Some(p) => p.clone(),
         None => {
-            let dir = cli
-                .output_dir
-                .clone()
-                .unwrap_or_else(|| names::default_dir(audio));
+            let dir = match &cli.output_dir {
+                Some(d) => d.clone(),
+                // Music goes where the command runs, videos to ~/Videos/DownVid.
+                None if audio => std::env::current_dir().context("reading the current folder")?,
+                None => names::video_dir(),
+            };
             fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
             let name = match &meta {
                 Some(m) => names::sanitize(&m.file_name()),
@@ -877,21 +885,24 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
         print_header(l, &opt, &title, meta.as_ref());
     }
 
+    // Intermediate files live in the cache, not next to the output.
     let parts = names::parts_dir(&out);
     match (opt.kind, &ff) {
         (Kind::Mp4, _) => {
             let pb = bytes_bar(cli.quiet);
+            let file = parts.join("file");
             download::download_file(
                 &FileJob {
                     url: &opt.url,
                     headers: &opt.headers,
-                    dst: &out,
+                    dst: &file,
                     chunk_size: opt.chunk_size,
                     connections: cli.connections,
                 },
                 &pb,
             )?;
             pb.finish_and_clear();
+            finish_into(&file, &out)?;
         }
         (Kind::Merge, Some(ff)) => run_merge(cli, &opt, ff, &parts, &out)?,
         (Kind::Hls, Some(ff)) => run_hls(cli, &opt, ff, &parts, &out)?,
@@ -1016,13 +1027,23 @@ fn step_bar(quiet: bool, template: &str) -> ProgressBar {
     pb
 }
 
-/// Moves a finished file from the parts folder into place.
+/// Moves a finished file from the parts folder (in the cache) into place.
 fn finish_into(tmp_out: &Path, out: &Path) -> Result<()> {
-    if fs::rename(tmp_out, out).is_err() {
-        // Another drive (Windows): copy instead.
-        fs::copy(tmp_out, out).with_context(|| format!("saving {}", out.display()))?;
+    if fs::rename(tmp_out, out).is_ok() {
+        return Ok(());
     }
-    Ok(())
+    // Another drive or file system: copied under a temporary name, then
+    // renamed, so an interrupted copy never looks like a finished file.
+    let mut part = out.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let r = fs::copy(tmp_out, &part)
+        .and_then(|_| fs::rename(&part, out))
+        .with_context(|| format!("saving {}", out.display()));
+    if r.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    r
 }
 
 fn run_merge(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Path) -> Result<()> {

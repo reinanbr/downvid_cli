@@ -11,9 +11,16 @@ All notable changes to this project are documented here. The format follows
 - `downvid music -s` downloads several songs at once: type `1, 3, 6` at the
   prompt (or `1 3 6`, ranges such as `2-5`), or pass `--pick 1,3,6`. Each
   song is downloaded in turn, and one that fails does not stop the others.
-- `downvid music -s` saves the songs in the current folder instead of
-  `~/Music/DownVid` (`-o DIR` still picks another folder; `-O FILE` takes
-  one song only). Music links (`downvid URL`) still go to `~/Music/DownVid`.
+- Music is saved in the current folder instead of `~/Music/DownVid`: music
+  links (YouTube Music, SoundCloud, Spotify, Deezer, Apple Music), `-a` and
+  `downvid music -s` (`-o DIR` still picks another folder; with
+  `downvid music`, `-O FILE` takes one song only). Videos still go to
+  `~/Videos/DownVid`.
+- Unfinished downloads keep their pieces in DownVid's cache
+  (`~/.cache/downvid/parts`, `%LOCALAPPDATA%\downvid\parts`) instead of a
+  `.parts` folder or `.part` files next to the output; running the same
+  command again still resumes them, and those abandoned for over a week are
+  deleted. `downvid tools` shows the folder.
 
 ## [0.1.0] - 2026-12-06
 

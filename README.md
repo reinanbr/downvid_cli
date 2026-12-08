@@ -21,7 +21,7 @@ $ downvid https://music.youtube.com/watch?v=dyVCd0MkCcw
 ▶ B Lou - Bank Account (Instrumental)
   YouTube Music · 2:21 · M4A · AAC 130 kbps · original · 2.3 MB
   Bank Account (Instrumental) - Single · 2017 · track 1 (tags: itunes)
-✓ Saved /home/me/Music/DownVid/B Lou - Bank Account (Instrumental).m4a (2.3 MB)
+✓ Saved /home/me/B Lou - Bank Account (Instrumental).m4a (2.3 MB)
 ```
 
 ## Install
@@ -202,16 +202,18 @@ Enter (or `q`) cancels. The answer can also be piped:
 | Type | Folder |
 |---|---|
 | Videos | `~/Videos/DownVid` (Windows: `%USERPROFILE%\Videos\DownVid`) |
-| Music | `~/Music/DownVid` (Windows: `%USERPROFILE%\Music\DownVid`) |
-| Songs from `downvid music -s` | The current folder |
+| Music (music links, `-a`, `downvid music -s`) | The current folder: where you run `downvid` |
+| Unfinished downloads | `~/.cache/downvid/parts` (Windows: `%LOCALAPPDATA%\downvid\parts`), never next to your files |
 
 `-o DIR` picks another folder, `-O FILE` an exact file name. Names come from
 the title ("Artist - Title" for songs); an existing file is never
 overwritten (`Title (2).mp4`). When the output is piped, DownVid prints only
 the saved path, for scripts: `file=$(downvid URL)`.
 
-**Interrupted?** Run the same command again: the download continues where
-it stopped.
+**Interrupted?** Run the same command again (for music, from the same
+folder): the download continues where it stopped. Its pieces wait in
+DownVid's cache folder; those of a download left unfinished for over a week
+are deleted.
 
 **Content that needs login** (age-restricted videos, private Instagram
 accounts you follow…): `--cookies-from-browser firefox` (or `chrome`,
@@ -303,7 +305,7 @@ sequenceDiagram
     end
     M->>F: -c copy into MP4, or audio copy/encode + tags + cover
     F-->>M: file
-    M-->>U: ~/Videos/DownVid or ~/Music/DownVid
+    M-->>U: ~/Videos/DownVid or the current folder
 ```
 
 | Link | Route |
@@ -365,7 +367,10 @@ tags, ffmpeg).
   attempts with backoff); signed links that expire (HTTP 401/403/404/410)
   stop the download with a hint to run the command again. Finished chunks
   are recorded in `<file>.part.dvstate`, so the next run continues from
-  there.
+  there. All intermediate files live in a folder of DownVid's cache
+  (`~/.cache/downvid/parts/<hash of the output path>`), so they never
+  clutter the output folder and the same command finds them again; the
+  finished file is then moved (or copied, across drives) into place.
 - **Separate video + audio** ("merge"): both streams download in parallel,
   then `ffmpeg -c copy -movflags +faststart` joins them into an MP4.
 - **HLS** (`src/hls.rs`): segments are fetched in parallel, AES-128 segments
