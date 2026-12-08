@@ -67,7 +67,7 @@ Spotify/Deezer/Apple Music tracks (matched to the same recording on YouTube Musi
 Videos are saved as MP4 in ~/Videos/DownVid; music links (YouTube Music, SoundCloud, Spotify, \
 Deezer, Apple Music) are saved as audio in ~/Music/DownVid, tagged with title, artist, album, year \
 and a square cover. No link? `downvid music -s \"song or artist\"` searches YouTube Music and \
-downloads the song you pick.
+downloads the songs you pick (one, or several such as 1,3,6) into the current folder.
 
 Use DownVid only with content that is your own, public, or that you are authorized to download, \
 respecting each platform's terms of service and copyright.";
@@ -169,7 +169,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 enum Cmd {
-    /// Search YouTube Music and download the song you pick.
+    /// Search YouTube Music and download the songs you pick into the current folder.
     Music(MusicArgs),
     /// Show the tools DownVid uses (yt-dlp, ffmpeg, JavaScript runtime) and its folders.
     Tools,
@@ -180,7 +180,8 @@ enum Cmd {
 const MUSIC_EXAMPLES: &str = "Examples:
   downvid music -s \"bank account instrumental\"
   downvid music -s b lou bank account -n 5 --list
-  downvid music -s \"bank account instrumental\" --pick 1 --audio-format mp3";
+  downvid music -s \"bank account instrumental\" --pick 1 --audio-format mp3
+  downvid music -s \"b lou\" --pick 1,3,6";
 
 #[derive(Args, Debug, Clone)]
 #[command(after_help = MUSIC_EXAMPLES)]
@@ -194,9 +195,10 @@ struct MusicArgs {
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=100))]
     limit: usize,
 
-    /// Download song N of the list without asking.
-    #[arg(short, long, value_name = "N", conflicts_with = "list")]
-    pick: Option<usize>,
+    /// Download these songs of the list without asking: one number, or
+    /// several such as 1,3,6 (ranges too: 2-5).
+    #[arg(short, long, num_args = 1.., value_name = "N", conflicts_with = "list")]
+    pick: Vec<String>,
 
     /// Only list the songs.
     #[arg(short, long)]
@@ -210,11 +212,11 @@ struct MusicArgs {
     #[arg(long)]
     video: bool,
 
-    /// Folder for the file (default: ~/Music/DownVid, or ~/Videos/DownVid with --video).
+    /// Folder for the files (default: the current folder).
     #[arg(short = 'o', long, value_name = "DIR")]
     output_dir: Option<PathBuf>,
 
-    /// Exact output file.
+    /// Exact output file (one song only).
     #[arg(short = 'O', long, value_name = "FILE")]
     output: Option<PathBuf>,
 }
@@ -311,9 +313,10 @@ fn update(opts: &ToolOptions) -> Result<()> {
     Ok(())
 }
 
-/// `downvid music -s QUERY`: lists songs from YouTube Music, asks which one
-/// (or takes --pick) and downloads it like a YouTube Music link: audio with
-/// tags and cover by default.
+/// `downvid music -s QUERY`: lists songs from YouTube Music, asks which ones
+/// (or takes --pick) and downloads each like a YouTube Music link, into the
+/// current folder unless -o/-O say otherwise: audio with tags and cover by
+/// default.
 fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode> {
     let query = ytmusic::check_query(&m.search.join(" "))?;
     let sp = spinner(
@@ -330,20 +333,23 @@ fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode
     if m.list {
         return Ok(ExitCode::SUCCESS);
     }
-    let n = match m.pick {
-        Some(n) if (1..=tracks.len()).contains(&n) => n,
-        Some(n) => bail!("--pick {n}: the list has {} songs", tracks.len()),
-        None => match ask_number(tracks.len())? {
-            Some(n) => n,
+    let picks = if m.pick.is_empty() {
+        match ask_selection(tracks.len())? {
+            Some(p) => p,
             None => {
                 eprintln!("Nothing downloaded.");
                 return Ok(ExitCode::SUCCESS);
             }
-        },
+        }
+    } else {
+        parse_selection(&m.pick.join(" "), tracks.len())
+            .map_err(|e| anyhow!("--pick: {e} (the list has {} songs)", tracks.len()))?
     };
-    let track = &tracks[n - 1];
-    let l = link::parse(&track.url()).ok_or_else(|| anyhow!("invalid track link"))?;
-    // The rest is the normal download of a YouTube Music link.
+    if picks.len() > 1 && m.output.is_some() {
+        bail!("--output takes one song; use --output-dir for several");
+    }
+    // The rest is the normal download of a YouTube Music link, saved in the
+    // folder the command runs from.
     let mut dl = cli.clone();
     dl.command = None;
     dl.urls.clear();
@@ -351,13 +357,38 @@ fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode
     dl.audio = !m.video;
     dl.video = m.video;
     dl.audio_format = m.audio_format;
-    dl.output_dir = m.output_dir.clone();
+    dl.output_dir = Some(match &m.output_dir {
+        Some(d) => d.clone(),
+        None => std::env::current_dir().context("reading the current folder")?,
+    });
     dl.output = m.output.clone();
     dl.pick = None;
     dl.list = false;
     dl.playlist = false;
-    process(&dl, opts, &l)?;
-    Ok(ExitCode::SUCCESS)
+
+    let total = picks.len();
+    let mut failed = 0;
+    for (i, &n) in picks.iter().enumerate() {
+        let track = &tracks[n - 1];
+        if total > 1 && !cli.quiet {
+            eprintln!("[{}/{total}] {}. {}", i + 1, n, track.title);
+        }
+        let res = link::parse(&track.url())
+            .ok_or_else(|| anyhow!("invalid track link"))
+            .and_then(|l| process(&dl, opts, &l));
+        if let Err(e) = res {
+            failed += 1;
+            eprintln!("error: {e:#}");
+        }
+    }
+    if failed > 0 && total > 1 {
+        eprintln!("{failed} of {total} songs failed");
+    }
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// The numbered list, on standard output:
@@ -413,13 +444,14 @@ fn track_details(t: &ytmusic::Track) -> String {
     info.join(" · ")
 }
 
-/// Asks for a number of the list; None when the user cancels (Enter, q,
-/// end of input). Also reads a piped answer: `echo 3 | downvid music -s …`.
-fn ask_number(max: usize) -> Result<Option<usize>> {
+/// Asks for the songs to download, one number or several (`1, 3, 6`); None
+/// when the user cancels (Enter, q, end of input). Also reads a piped
+/// answer: `echo 1,3 | downvid music -s …`.
+fn ask_selection(max: usize) -> Result<Option<Vec<usize>>> {
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
     loop {
-        eprint!("Download which song? [1-{max}, Enter to cancel]: ");
+        eprint!("Download which songs? [1-{max}, several as 1,3,6; Enter to cancel]: ");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         if stdin.lock().read_line(&mut line)? == 0 {
@@ -435,12 +467,45 @@ fn ask_number(max: usize) -> Result<Option<usize>> {
         if answer.is_empty() || answer.eq_ignore_ascii_case("q") {
             return Ok(None);
         }
-        match answer.trim_start_matches('#').parse::<usize>() {
-            Ok(n) if (1..=max).contains(&n) => return Ok(Some(n)),
-            _ if interactive => eprintln!("Type a number from 1 to {max}."),
-            _ => bail!("\"{answer}\" is not a number from 1 to {max}"),
+        match parse_selection(answer, max) {
+            Ok(p) => return Ok(Some(p)),
+            Err(e) if interactive => {
+                eprintln!("{e}. Type numbers from 1 to {max}, such as 1,3,6 or 2-5.")
+            }
+            Err(e) => bail!("{e}"),
         }
     }
+}
+
+/// Song numbers from a list such as `3`, `1,3,6`, `1, 3, 6`, `1 3 6` or with
+/// ranges (`2-5`), each from 1 to `max`. In the order given, each song once.
+fn parse_selection(text: &str, max: usize) -> Result<Vec<usize>, String> {
+    // "2 - 5" is the range 2-5, not three items.
+    let text = text.split('-').map(str::trim).collect::<Vec<_>>().join("-");
+    let mut picks = Vec::new();
+    for item in text
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+    {
+        let bad = || format!("\"{item}\" is not a number from 1 to {max}");
+        let num = |s: &str| match s.trim_start_matches('#').parse::<usize>() {
+            Ok(n) if (1..=max).contains(&n) => Ok(n),
+            _ => Err(bad()),
+        };
+        let (a, b) = match item.split_once('-') {
+            Some((a, b)) => (num(a)?, num(b)?),
+            None => (num(item)?, num(item)?),
+        };
+        for n in a.min(b)..=a.max(b) {
+            if !picks.contains(&n) {
+                picks.push(n);
+            }
+        }
+    }
+    if picks.is_empty() {
+        return Err("no song number given".into());
+    }
+    Ok(picks)
 }
 
 fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
@@ -1204,6 +1269,48 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["downvid", "-p", "9", "u"]).unwrap();
         assert!(choose(&opts, &cli, true).is_err());
+    }
+
+    #[test]
+    fn song_selection() {
+        assert_eq!(parse_selection("3", 20), Ok(vec![3]));
+        assert_eq!(parse_selection("#3", 20), Ok(vec![3]));
+        assert_eq!(parse_selection("1, 3, 6", 20), Ok(vec![1, 3, 6]));
+        assert_eq!(parse_selection("1,3,6", 20), Ok(vec![1, 3, 6]));
+        assert_eq!(parse_selection("6 1  3", 20), Ok(vec![6, 1, 3]));
+        assert_eq!(parse_selection("2-4, 9", 20), Ok(vec![2, 3, 4, 9]));
+        assert_eq!(parse_selection("2 - 4", 20), Ok(vec![2, 3, 4]));
+        assert_eq!(parse_selection("4-2", 20), Ok(vec![2, 3, 4]));
+        assert_eq!(parse_selection("3, 1, 3, 1-2", 20), Ok(vec![3, 1, 2]));
+        assert!(parse_selection("0", 20).is_err());
+        assert!(parse_selection("21", 20).is_err());
+        assert!(parse_selection("1, 21", 20).is_err());
+        assert!(parse_selection("a", 20).is_err());
+        assert!(parse_selection("-5", 20).is_err());
+        assert!(parse_selection("3-", 20).is_err());
+        assert!(parse_selection(" , ", 20).is_err());
+    }
+
+    #[test]
+    fn music_pick_takes_several() {
+        let picks = |args: &[&str]| {
+            let c = Cli::try_parse_from(args).unwrap();
+            match c.command {
+                Some(Cmd::Music(m)) => parse_selection(&m.pick.join(" "), 20),
+                _ => panic!("not the music command"),
+            }
+        };
+        let base = ["downvid", "music", "-s", "x", "--pick"];
+        assert_eq!(picks(&[&base[..], &["1,3,6"]].concat()), Ok(vec![1, 3, 6]));
+        assert_eq!(
+            picks(&[&base[..], &["1, 3, 6"]].concat()),
+            Ok(vec![1, 3, 6])
+        );
+        assert_eq!(
+            picks(&[&base[..], &["1", "3", "6"]].concat()),
+            Ok(vec![1, 3, 6])
+        );
+        assert!(Cli::try_parse_from(["downvid", "music", "-s", "x", "-p", "1", "-l"]).is_err());
     }
 
     #[test]

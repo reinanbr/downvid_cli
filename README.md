@@ -133,7 +133,7 @@ downvid "Look at this https://youtu.be/aqz-KE-bpKQ?si=x !"    # any text with a 
 | `downvid -l URL` | Lists every option with its size, then `downvid -p N URL` picks one |
 | `downvid --playlist URL` | Every entry of a playlist, album or channel |
 | `downvid -i links.txt` | Every link in a file (one per line, `#` comments); `-i -` reads standard input |
-| `downvid music -s "song or artist"` | Searches YouTube Music, lists the songs and downloads the one you pick ([below](#search-youtube-music)) |
+| `downvid music -s "song or artist"` | Searches YouTube Music, lists the songs and downloads the ones you pick into the current folder ([below](#search-youtube-music)) |
 
 ```console
 $ downvid -l https://www.youtube.com/watch?v=aqz-KE-bpKQ
@@ -153,7 +153,9 @@ square cover** written into them, so music players show them properly.
 ### Search YouTube Music
 
 No link? Search for it: `downvid music -s` lists the songs YouTube Music
-finds, with the total, and asks which one to download. Type its number:
+finds, with the total, and asks which ones to download. Type one number, or
+several separated by commas (`1, 3, 6`; ranges such as `2-5` work too). The
+songs are saved in the **folder you run the command from**:
 
 ```console
 $ downvid music -s "account bank instrumental"
@@ -170,27 +172,30 @@ $ downvid music -s "account bank instrumental"
       B Lou · 2:22 · 2017 · Bank Account (single) · 18M plays
   …
 
-Download which song? [1-20, Enter to cancel]: 18
+Download which songs? [1-20, several as 1,3,6; Enter to cancel]: 18
 ▶ B Lou - Bank Account (Instrumental)
   YouTube Music · 2:21 · M4A · AAC 130 kbps · original · 2.3 MB
   Bank Account (Instrumental) - Single · 2017 · track 1 (tags: itunes)
-✓ Saved /home/me/Music/DownVid/B Lou - Bank Account (Instrumental).m4a (2.3 MB)
+✓ Saved /home/me/B Lou - Bank Account (Instrumental).m4a (2.3 MB)
 ```
 
 Each song shows the **artist, duration, year, album (album, single or EP),
-play count** and whether it is **explicit**. The chosen song is saved like
-any YouTube Music link: M4A with tags and cover.
+play count** and whether it is **explicit**. Each chosen song is saved like
+any YouTube Music link: M4A with tags and cover. With several songs, each
+one shows `[2/3]` before it; one that fails does not stop the others.
 
 | Option | Does |
 |---|---|
 | `-s, --search TEXT` | What to look for: song, artist or both (quotes are optional: `-s b lou bank account`) |
 | `-n, --limit N` | How many songs to list, 1–100 (default 20) |
-| `-p, --pick N` | Download song N without asking (scripts) |
+| `-p, --pick N` | Download these songs without asking (scripts): `--pick 3`, `--pick 1,3,6`, `--pick 2-5` |
 | `-l, --list` | Only list the songs |
-| `--audio-format mp3`, `--video`, `-o DIR`, `-O FILE` | As for links |
+| `-o DIR` | Another folder (default: the current folder) |
+| `-O FILE` | An exact file name (one song only) |
+| `--audio-format mp3`, `--video` | As for links |
 
 Enter (or `q`) cancels. The answer can also be piped:
-`echo 1 | downvid music -s "b lou bank account"`.
+`echo 1,3 | downvid music -s "b lou bank account"`.
 
 **Where files go**
 
@@ -198,6 +203,7 @@ Enter (or `q`) cancels. The answer can also be piped:
 |---|---|
 | Videos | `~/Videos/DownVid` (Windows: `%USERPROFILE%\Videos\DownVid`) |
 | Music | `~/Music/DownVid` (Windows: `%USERPROFILE%\Music\DownVid`) |
+| Songs from `downvid music -s` | The current folder |
 
 `-o DIR` picks another folder, `-O FILE` an exact file name. Names come from
 the title ("Artist - Title" for songs); an existing file is never
@@ -225,7 +231,8 @@ yt-dlp now.
 - **Music services**: Spotify, Deezer and Apple Music links are matched to
   the same recording on YouTube Music (their own audio is DRM-protected).
 - **Search**: `downvid music -s "song or artist"` lists YouTube Music songs
-  with artist, duration, year, album and plays; type a number to download.
+  with artist, duration, year, album and plays; type one or more numbers
+  (`1, 3, 6`) to download them into the current folder.
 - **Video**: one option per resolution — H.264 up to 1080p for
   compatibility, VP9/AV1 above — always saved as **MP4**; separate
   video/audio streams and HLS are copied without re-encoding.

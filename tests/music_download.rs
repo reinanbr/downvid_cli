@@ -250,6 +250,51 @@ fn music_search_downloads_the_pick() {
 }
 
 #[test]
+#[ignore = "network: searches YouTube Music and downloads two songs"]
+fn music_search_downloads_several_into_the_current_folder() {
+    let dir = temp_dir("music-several");
+    let out = Command::new(env!("CARGO_BIN_EXE_downvid"))
+        .args([
+            "--quiet",
+            "music",
+            "-s",
+            "B Lou Bank Account Instrumental",
+            "-n",
+            "3",
+            "--pick",
+            "1, 3",
+        ])
+        .current_dir(&dir)
+        .output()
+        .expect("run downvid");
+    let (ok, stderr) = (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    );
+    if refused_on_ci(
+        "music_search_downloads_several_into_the_current_folder",
+        ok,
+        &stderr,
+    ) {
+        return;
+    }
+    assert!(ok, "downvid failed:\n{stderr}");
+    let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .collect();
+    assert_eq!(files.len(), 2, "expected two songs: {files:?}");
+    assert!(
+        files
+            .iter()
+            .any(|f| f.file_name().unwrap() == "B Lou - Bank Account (Instrumental).m4a"),
+        "{files:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn music_search_checks_its_arguments() {
     let (ok, _, stderr) = downvid(&["music"]);
     assert!(!ok);

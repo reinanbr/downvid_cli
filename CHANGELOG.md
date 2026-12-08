@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `downvid music -s` downloads several songs at once: type `1, 3, 6` at the
+  prompt (or `1 3 6`, ranges such as `2-5`), or pass `--pick 1,3,6`. Each
+  song is downloaded in turn, and one that fails does not stop the others.
+- `downvid music -s` saves the songs in the current folder instead of
+  `~/Music/DownVid` (`-o DIR` still picks another folder; `-O FILE` takes
+  one song only). Music links (`downvid URL`) still go to `~/Music/DownVid`.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
