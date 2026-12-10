@@ -1,29 +1,37 @@
 //! HLS: m3u8 parsing (master and media playlists, AES-128, byte ranges,
-//! fMP4 init sections) and a parallel segment downloader. ffmpeg copies the
-//! joined segments into an MP4. Port of the app's Go `hls` package.
+//! fMP4 init sections) and a parallel segment downloader ([`download`])
+//! that assembles one MP4, with ffmpeg when available and with the built-in
+//! remuxer ([`crate::media`]) otherwise. Port of the Go `hls` packages.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::NoPadding};
-use anyhow::{Context, Result, anyhow, bail};
-use indicatif::ProgressBar;
 use url::Url;
 
+use crate::error::{Result, bail, err};
 use crate::net::{self, Headers};
 
+mod download;
+#[cfg(test)]
+use download::check_downloadable;
+pub use download::{HlsRequest, HlsResult, download};
+
+/// One quality of a master playlist.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Variant {
+    /// The URL (resolved against the playlist).
     pub url: String,
+    /// Peak bits per second (`BANDWIDTH`).
     pub bandwidth: u64,
+    /// Width from `RESOLUTION` (0 when absent).
     pub width: u32,
+    /// Height from `RESOLUTION` (0 when absent).
     pub height: u32,
+    /// The `CODECS` attribute.
     pub codecs: String,
+    /// The `FRAME-RATE` attribute.
     pub frame_rate: f64,
+    /// The `AUDIO` group id.
     pub audio_group: String,
     /// Separate audio rendition, if any.
     pub audio_url: Option<String>,
@@ -40,6 +48,20 @@ impl Variant {
                 .iter()
                 .any(|p| c.starts_with(p))
         })
+    }
+
+    /// H.264 video (or unknown codecs, which usually are H.264).
+    pub fn is_avc(&self) -> bool {
+        self.codecs.is_empty() || self.codecs.contains("avc1") || self.codecs.contains("avc3")
+    }
+
+    /// False for AC-3, E-AC-3, AC-4, Opus and FLAC audio, which the MP4
+    /// copy cannot carry; unknown codecs are assumed to be AAC.
+    pub fn has_muxable_audio(&self) -> bool {
+        let c = self.codecs.to_lowercase();
+        !["ac-3", "ec-3", "ac-4", "opus", "flac"]
+            .iter()
+            .any(|x| c.contains(x))
     }
 
     /// "1080p · 5.2 Mbps".
@@ -69,45 +91,67 @@ struct Rendition {
     default: bool,
 }
 
+/// An `EXT-X-KEY`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Key {
     /// AES-128, SAMPLE-AES...
     pub method: String,
+    /// Where the key is fetched.
     pub uri: String,
     /// None: derived from the media sequence number.
     pub iv: Option<[u8; 16]>,
 }
 
+/// An `EXT-X-BYTERANGE`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ByteRange {
+    /// Bytes.
     pub length: u64,
+    /// Start offset.
     pub offset: u64,
 }
 
+/// An `EXT-X-MAP` initialization section.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InitMap {
+    /// The URL (resolved against the playlist).
     pub url: String,
+    /// Part of the resource, if not all of it.
     pub range: Option<ByteRange>,
 }
 
+/// A media segment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
+    /// The URL (resolved against the playlist).
     pub url: String,
+    /// Seconds (`EXTINF`).
     pub duration: f64,
+    /// Media sequence number.
     pub seq: u64,
+    /// Its AES key (`None`: clear).
     pub key: Option<Key>,
+    /// Part of the resource, if not all of it.
     pub range: Option<ByteRange>,
+    /// Its init section (fMP4).
     pub map: Option<InitMap>,
 }
 
+/// A parsed master or media playlist.
 #[derive(Debug, Clone, Default)]
 pub struct Playlist {
+    /// A master playlist (variants, no segments).
     pub master: bool,
+    /// Master: the qualities.
     pub variants: Vec<Variant>,
     renditions: Vec<Rendition>,
+    /// Media: the segments.
     pub segments: Vec<Segment>,
+    /// `EXT-X-ENDLIST` seen.
     pub end_list: bool,
+    /// `EXT-X-PLAYLIST-TYPE` (VOD, EVENT).
     pub playlist_type: String,
+    /// Sum of the segment durations.
     pub total_duration: f64,
 }
 
@@ -124,7 +168,8 @@ pub fn parse(data: &str, base: &str) -> Result<Playlist> {
     if !data.trim_start().starts_with("#EXTM3U") {
         bail!("not an m3u8 playlist");
     }
-    let base = Url::parse(base).with_context(|| format!("bad playlist URL {base}"))?;
+    let base = Url::parse(base)
+        .map_err(|e| crate::Error::Invalid(format!("bad playlist URL {base}: {e}")))?;
     let resolve = |r: &str| {
         base.join(r.trim())
             .map(|u| u.to_string())
@@ -342,6 +387,18 @@ fn parse_iv(s: &str) -> Option<[u8; 16]> {
     Some(iv)
 }
 
+/// Orders variants best first: by height, then H.264 before other codecs
+/// (it plays everywhere), then muxable audio, then bandwidth.
+pub fn sort_variants(vs: &mut [Variant]) {
+    vs.sort_by(|a, b| {
+        b.height
+            .cmp(&a.height)
+            .then(b.is_avc().cmp(&a.is_avc()))
+            .then(b.has_muxable_audio().cmp(&a.has_muxable_audio()))
+            .then(b.bandwidth.cmp(&a.bandwidth))
+    });
+}
+
 /// Picks the best variant: highest resolution, then bandwidth.
 pub fn best_variant(vs: &[Variant]) -> Option<&Variant> {
     vs.iter()
@@ -350,8 +407,21 @@ pub fn best_variant(vs: &[Variant]) -> Option<&Variant> {
         .or_else(|| vs.iter().max_by_key(|v| v.bandwidth))
 }
 
+/// Fetches and parses a playlist; relative URIs resolve against the final
+/// URL after redirects.
 pub fn fetch_playlist(url: &str, headers: &Headers) -> Result<Playlist> {
-    let (body, final_url) = net::retry(3, "playlist", || net::get_bytes(url, headers, 16 << 20))?;
+    fetch_playlist_with(url, headers, &crate::CancelToken::none())
+}
+
+/// [`fetch_playlist`] whose retries stop when `cancel` fires.
+pub fn fetch_playlist_with(
+    url: &str,
+    headers: &Headers,
+    cancel: &crate::CancelToken,
+) -> Result<Playlist> {
+    let (body, final_url) = net::retry_until(3, "playlist", cancel, || {
+        net::get_bytes(url, headers, 16 << 20)
+    })?;
     parse(&String::from_utf8_lossy(&body), &final_url)
 }
 
@@ -362,189 +432,9 @@ pub fn load_media(url: &str, headers: &Headers) -> Result<(Playlist, Option<Stri
     if !pl.master {
         return Ok((pl, None));
     }
-    let v =
-        best_variant(&pl.variants).ok_or_else(|| anyhow!("master playlist without variants"))?;
+    let v = best_variant(&pl.variants).ok_or_else(|| err!("master playlist without variants"))?;
     let audio = v.audio_url.clone();
     Ok((fetch_playlist(&v.url, headers)?, audio))
-}
-
-/// The downloaded renditions, ready for ffmpeg.
-pub struct Fetched {
-    pub video: PathBuf,
-    pub audio: Option<PathBuf>,
-}
-
-/// Downloads the video (and separate audio) renditions into `tmp` and joins
-/// each one (init section + segments) into a single file. Segments already
-/// on disk from an earlier run are reused. `pb` counts segments.
-pub fn download(
-    url: &str,
-    audio_url: Option<&str>,
-    headers: &Headers,
-    tmp: &Path,
-    connections: usize,
-    pb: &ProgressBar,
-) -> Result<Fetched> {
-    fs::create_dir_all(tmp)?;
-    let (video, master_audio) = load_media(url, headers)?;
-    check_downloadable(&video)?;
-    let audio_url = audio_url.map(String::from).or(master_audio);
-    let audio = match &audio_url {
-        Some(a) => {
-            let (pl, _) = load_media(a, headers)?;
-            check_downloadable(&pl)?;
-            Some(pl)
-        }
-        None => None,
-    };
-    let mut jobs: Vec<(Segment, PathBuf)> = seg_jobs(&video, tmp, "v");
-    if let Some(a) = &audio {
-        jobs.extend(seg_jobs(a, tmp, "a"));
-    }
-    pb.set_length(jobs.len() as u64);
-    fetch_all(&jobs, headers, connections, pb)?;
-
-    let join = |pl: &Playlist, prefix: &str| -> Result<PathBuf> {
-        let out = tmp.join(format!("{prefix}.join"));
-        let mut w = BufWriter::new(File::create(&out)?);
-        if let Some(m) = pl.segments.first().and_then(|s| s.map.as_ref()) {
-            let init = net::retry(4, "init segment", || fetch_bytes(&m.url, m.range, headers))?;
-            w.write_all(&init)?;
-        }
-        for (_, path) in seg_jobs(pl, tmp, prefix) {
-            let mut f = File::open(&path)?;
-            std::io::copy(&mut f, &mut w)?;
-        }
-        w.flush()?;
-        Ok(out)
-    };
-    let v = join(&video, "v")?;
-    let a = audio.as_ref().map(|pl| join(pl, "a")).transpose()?;
-    Ok(Fetched { video: v, audio: a })
-}
-
-fn check_downloadable(pl: &Playlist) -> Result<()> {
-    if pl.is_live() {
-        bail!("live streams are not supported");
-    }
-    if pl.segments.is_empty() {
-        bail!("the playlist has no segments");
-    }
-    if let Some(k) = pl
-        .segments
-        .iter()
-        .filter_map(|s| s.key.as_ref())
-        .find(|k| k.method != "AES-128")
-    {
-        bail!(
-            "encrypted stream ({}) — DRM-protected content cannot be downloaded",
-            k.method
-        );
-    }
-    Ok(())
-}
-
-fn seg_jobs(pl: &Playlist, tmp: &Path, prefix: &str) -> Vec<(Segment, PathBuf)> {
-    pl.segments
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.clone(), tmp.join(format!("{prefix}_{i:05}.seg"))))
-        .collect()
-}
-
-fn fetch_all(
-    jobs: &[(Segment, PathBuf)],
-    headers: &Headers,
-    conns: usize,
-    pb: &ProgressBar,
-) -> Result<()> {
-    let next = AtomicUsize::new(0);
-    let abort = AtomicBool::new(false);
-    let err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    let keys: Mutex<HashMap<String, [u8; 16]>> = Mutex::new(HashMap::new());
-    std::thread::scope(|s| {
-        for _ in 0..conns.clamp(1, 16).min(jobs.len()) {
-            s.spawn(|| {
-                loop {
-                    if abort.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((seg, path)) = jobs.get(i) else {
-                        return;
-                    };
-                    match fetch_segment(seg, path, headers, &keys) {
-                        Ok(()) => pb.inc(1),
-                        Err(e) => {
-                            abort.store(true, Ordering::Relaxed);
-                            err.lock()
-                                .unwrap()
-                                .get_or_insert(e.context(format!("segment {}", seg.seq)));
-                            return;
-                        }
-                    }
-                }
-            });
-        }
-    });
-    match err.into_inner().unwrap() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-fn fetch_bytes(url: &str, range: Option<ByteRange>, headers: &Headers) -> Result<Vec<u8>> {
-    let mut h = headers.clone();
-    h.insert("Accept-Encoding".into(), "identity".into());
-    if let Some(r) = range {
-        h.insert(
-            "Range".into(),
-            format!("bytes={}-{}", r.offset, r.offset + r.length - 1),
-        );
-    }
-    let (b, _) = net::get_bytes(url, &h, 512 << 20)?;
-    Ok(b)
-}
-
-fn fetch_segment(
-    seg: &Segment,
-    path: &Path,
-    headers: &Headers,
-    keys: &Mutex<HashMap<String, [u8; 16]>>,
-) -> Result<()> {
-    // Written via rename, so an existing file is complete.
-    if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
-        return Ok(());
-    }
-    let mut data = net::retry(5, "segment", || fetch_bytes(&seg.url, seg.range, headers))?;
-    net::ensure_not_html(&data, &seg.url)?;
-    if let Some(k) = &seg.key {
-        let key = {
-            let cached = keys.lock().unwrap().get(&k.uri).copied();
-            match cached {
-                Some(key) => key,
-                None => {
-                    let b = net::retry(4, "AES key", || fetch_bytes(&k.uri, None, headers))?;
-                    let key: [u8; 16] = b
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| anyhow!("AES key has {} bytes (expected 16)", b.len()))?;
-                    keys.lock().unwrap().insert(k.uri.clone(), key);
-                    key
-                }
-            }
-        };
-        let iv = k.iv.unwrap_or_else(|| {
-            let mut iv = [0u8; 16];
-            iv[8..].copy_from_slice(&seg.seq.to_be_bytes());
-            iv
-        });
-        data = decrypt_aes128(data, &key, &iv)?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, &data)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 /// AES-128-CBC with PKCS#7 padding removed.
@@ -554,7 +444,7 @@ pub fn decrypt_aes128(mut data: Vec<u8>, key: &[u8; 16], iv: &[u8; 16]) -> Resul
     }
     let dec = cbc::Decryptor::<aes::Aes128>::new(key.into(), iv.into());
     dec.decrypt_padded_mut::<NoPadding>(&mut data)
-        .map_err(|e| anyhow!("AES decryption failed: {e:?}"))?;
+        .map_err(|e| err!("AES decryption failed: {e:?}"))?;
     if let Some(&p) = data.last() {
         let p = p as usize;
         if p > 0 && p <= 16 && p <= data.len() {

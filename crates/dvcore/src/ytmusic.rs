@@ -12,11 +12,11 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Result, bail};
+use crate::error::{Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::net::{self, Headers, HttpStatus};
+use crate::net::{self, Headers};
 
 const API: &str = "https://music.youtube.com/youtubei/v1";
 
@@ -34,9 +34,13 @@ const ALBUM_WORKERS: usize = 20;
 /// A song found on YouTube Music.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Track {
+    /// YouTube video ID.
     pub video_id: String,
+    /// Song title.
     pub title: String,
+    /// Artists, in order.
     pub artists: Vec<String>,
+    /// Album title.
     pub album: String,
     /// The album's browse ID (`MPREb_…`), used to read its year.
     pub album_id: String,
@@ -44,6 +48,7 @@ pub struct Track {
     pub duration: f64,
     /// As YouTube Music shows it: "18M plays".
     pub plays: String,
+    /// Marked explicit.
     pub explicit: bool,
     /// From the album page; empty when unknown.
     pub year: String,
@@ -52,10 +57,12 @@ pub struct Track {
 }
 
 impl Track {
+    /// The `music.youtube.com` watch URL.
     pub fn url(&self) -> String {
         format!("https://music.youtube.com/watch?v={}", self.video_id)
     }
 
+    /// The artists joined with ", ".
     pub fn artist(&self) -> String {
         self.artists.join(", ")
     }
@@ -91,16 +98,8 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<Track>> {
 fn call(endpoint: &str, extra_query: &str, body: &Value, attempts: u32) -> Result<Value> {
     static LIVE_VERSION: OnceLock<Option<String>> = OnceLock::new();
     let url = format!("{API}/{endpoint}?prettyPrint=false{extra_query}");
-    let headers = Headers::from([
-        (
-            "Origin".to_string(),
-            "https://music.youtube.com".to_string(),
-        ),
-        (
-            "Referer".to_string(),
-            "https://music.youtube.com/".to_string(),
-        ),
-    ]);
+    let mut headers = Headers::new().with_referer("https://music.youtube.com/");
+    headers.set("Origin", "https://music.youtube.com");
     let send = |version: &str| {
         let mut b = body.clone();
         // No "gl": YouTube uses the region of the IP, the same that will
@@ -117,10 +116,7 @@ fn call(endpoint: &str, extra_query: &str, body: &Value, attempts: u32) -> Resul
         .and_then(|v| v.as_deref())
         .unwrap_or(CLIENT_VERSION);
     match send(version) {
-        Err(e)
-            if e.downcast_ref::<HttpStatus>()
-                .is_some_and(|s| matches!(s.code, 400 | 404)) =>
-        {
+        Err(e) if matches!(e.http_status(), Some(400 | 404)) => {
             match LIVE_VERSION.get_or_init(live_client_version) {
                 Some(v) if v != version => send(v),
                 _ => Err(e),
@@ -135,7 +131,8 @@ fn live_client_version() -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r#""INNERTUBE_CLIENT_VERSION":"([0-9.]+)""#).unwrap());
     // SOCS skips the cookie-consent page served in some regions.
-    let headers = Headers::from([("Cookie".to_string(), "SOCS=CAI".to_string())]);
+    let mut headers = Headers::new();
+    headers.cookie = "SOCS=CAI".into();
     let (page, _) = net::get_bytes("https://music.youtube.com/", &headers, 4 << 20).ok()?;
     let page = String::from_utf8_lossy(&page);
     re.captures(&page).map(|c| c[1].to_string())
@@ -370,7 +367,7 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> Value {
-        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/testdata/{name}", env!("CARGO_MANIFEST_DIR"));
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 

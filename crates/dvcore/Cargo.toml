@@ -1,0 +1,23 @@
+[package]
+name = "dvcore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "DownVid's download engine: extraction (yt-dlp, page scan, Instagram, Threads, X, music services), parallel ranged downloads, HLS, pure-Rust MP4 remuxing and a job manager"
+readme = "README.md"
+keywords = ["downloader", "hls", "mp4", "remux", "yt-dlp"]
+categories = ["multimedia", "network-programming"]
+
+[dependencies]
+aes = "0.8"
+cbc = "0.1"
+regex.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+unicode-normalization = "0.1"
+ureq.workspace = true
+url.workspace = true

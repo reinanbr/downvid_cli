@@ -19,19 +19,10 @@ macro_rules! out {
     }};
 }
 
-mod download;
-mod ffmpeg;
-mod hls;
-mod link;
-mod model;
-mod music;
-mod names;
-mod net;
-mod scan;
+mod meter;
+mod paths;
 mod tools;
 mod ui;
-mod ytdlp;
-mod ytmusic;
 
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
@@ -41,20 +32,30 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
-use crate::download::FileJob;
-use crate::ffmpeg::AudioSpec;
-use crate::link::{Platform, SharedLink};
-use crate::model::{AudioFormat, AudioQuality, DlOption, Kind, human_bytes, human_duration};
-use crate::music::Meta;
+use dvcore::link::{self, Platform, SharedLink};
+use dvcore::media::{self, AudioSpec, Ffmpeg};
+use dvcore::model::{
+    AudioFormat, AudioQuality, ExtractResult, Kind, MediaOption as DlOption, human_bytes,
+    human_duration,
+};
+use dvcore::music::{self, Meta};
+use dvcore::net::{self, DownloadOptions};
+use dvcore::ytdlp::{self, Info, YtDlp};
+use dvcore::{CancelToken, ErrorCode, hls, names, scan, ytmusic};
+use indicatif::ProgressBar;
+
+use crate::meter::Unit;
 use crate::tools::ToolOptions;
 use crate::ui::{ERR, OUT};
-use crate::ytdlp::{ExtractError, Info, YtDlp};
 
 /// The release version (set by CI from the tag), else Cargo's.
 const VERSION: &str = match option_env!("DV_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
 };
+
+/// Parallel connections per download unless --connections says otherwise.
+const DEFAULT_CONNECTIONS: usize = 8;
 
 const ABOUT: &str = "Downloads videos and music from public links: YouTube, YouTube Music, TikTok, \
 X/Twitter, Instagram, Facebook, SoundCloud, pages with MP4/HLS players, and Spotify/Deezer/Apple \
@@ -141,7 +142,7 @@ struct Cli {
     playlist: bool,
 
     /// Parallel connections per download (1–16).
-    #[arg(short, long, global = true, default_value_t = download::DEFAULT_CONNECTIONS, value_name = "N",
+    #[arg(short, long, global = true, default_value_t = DEFAULT_CONNECTIONS, value_name = "N",
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=16))]
     connections: usize,
 
@@ -257,7 +258,7 @@ fn main() -> ExitCode {
         quiet: cli.quiet,
     };
     if !matches!(cli.command, Some(Cmd::Tools | Cmd::Update)) {
-        names::prune_parts();
+        paths::prune_parts();
     }
     let result = match &cli.command {
         Some(Cmd::Music(m)) => music_search(&cli, m, &opts),
@@ -309,9 +310,7 @@ fn show_tools(opts: &ToolOptions) -> Result<()> {
     }
     match tools::find_ffmpeg(opts) {
         Some(p) => {
-            let v = ffmpeg::FFmpeg { path: p.clone() }
-                .version()
-                .unwrap_or_default();
+            let v = Ffmpeg::new(p.clone()).version().unwrap_or_default();
             let v = v
                 .trim_start_matches("ffmpeg version ")
                 .split(' ')
@@ -335,9 +334,9 @@ fn show_tools(opts: &ToolOptions) -> Result<()> {
     };
     tool_line("JavaScript", rt, details, !rt.starts_with("none"));
     let folder = |name: &str, p: PathBuf| tool_line(name, &p.display().to_string(), None, true);
-    folder("videos", names::video_dir());
+    folder("videos", paths::video_dir());
     tool_line("music", "the current folder", None, true);
-    folder("unfinished", names::parts_root());
+    folder("unfinished", paths::parts_root());
     folder("data", tools::data_dir());
     Ok(())
 }
@@ -673,7 +672,12 @@ fn run_playlist(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
         format!("Reading the playlist ({})…", l.source_label()),
         cli.quiet,
     );
-    let json = yt.json(&l.url, &["--flat-playlist", "--yes-playlist"]);
+    let json = yt.json(
+        &l.url,
+        &["--flat-playlist", "--yes-playlist"],
+        &l.source_label(),
+        &CancelToken::none(),
+    );
     sp.finish_and_clear();
     let json = json.map_err(|e| friendly(e, l))?;
     let v: serde_json::Value = serde_json::from_slice(&json)?;
@@ -732,12 +736,30 @@ fn needs_js(l: &SharedLink) -> bool {
     l.platform == Platform::YouTube || l.is_music_service()
 }
 
-/// Turns an extraction error into the platform's friendly message.
-fn friendly(e: anyhow::Error, l: &SharedLink) -> anyhow::Error {
-    match e.downcast_ref::<ExtractError>() {
-        Some(x) => anyhow!("{}", ytdlp::friendly_error(&x.stderr, &l.source_label())),
-        None => e,
+/// An extraction error as the CLI shows it: yt-dlp's friendly message,
+/// plus the flag that helps when the site wants a login.
+fn friendly(e: dvcore::Error, _l: &SharedLink) -> anyhow::Error {
+    let msg = e.to_string();
+    if e.code() == ErrorCode::LoginRequired && !msg.contains("--cookies") {
+        let msg = msg.trim_end_matches('.');
+        return anyhow!("{msg} (--cookies-from-browser).");
     }
+    e.into()
+}
+
+/// yt-dlp's JSON for a link, with the CLI's error messages.
+fn ytdlp_json(yt: &YtDlp, url: &str, extra: &[&str], l: &SharedLink) -> dvcore::Result<Vec<u8>> {
+    yt.json(url, extra, &l.source_label(), &CancelToken::none())
+}
+
+fn is_unsupported(e: &dvcore::Error) -> bool {
+    matches!(
+        e.root(),
+        dvcore::Error::Extract {
+            unsupported: true,
+            ..
+        }
+    )
 }
 
 /// Where the options came from.
@@ -746,7 +768,7 @@ enum Source {
         info: Box<Info>,
         link_meta: Option<Meta>,
     },
-    Scan(scan::ScanResult),
+    Scan(ExtractResult),
 }
 
 fn extract(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<Source> {
@@ -763,18 +785,18 @@ fn extract(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<Source> {
     // and DownVid's own scan run in parallel.
     let (yt_res, scan_res) = if l.platform == Platform::Generic {
         std::thread::scope(|s| {
-            let scan = s.spawn(|| scan::probe(&l.url));
-            let y = yt.json(&l.url, &first);
+            let scan = s.spawn(|| scan::probe(&l.url, &CancelToken::none()));
+            let y = ytdlp_json(&yt, &l.url, &first, l);
             (
                 y,
                 Some(
                     scan.join()
-                        .unwrap_or_else(|_| Err(anyhow!("page scan failed"))),
+                        .unwrap_or_else(|_| Err(dvcore::Error::Other("page scan failed".into()))),
                 ),
             )
         })
     } else {
-        (yt.json(&l.url, &first), None)
+        (ytdlp_json(&yt, &l.url, &first, l), None)
     };
     let yt_res = yt_res.and_then(|j| ytdlp::parse(&j));
     let result = match (yt_res, scan_res) {
@@ -785,12 +807,9 @@ fn extract(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<Source> {
             })
         }
         (_, Some(Ok(sc))) if !sc.options.is_empty() => Ok(Source::Scan(sc)),
-        (Err(e), None)
-            if e.downcast_ref::<ExtractError>()
-                .is_some_and(|x| ytdlp::is_unsupported(&x.stderr)) =>
-        {
+        (Err(e), None) if is_unsupported(&e) => {
             // The site has an extractor but it found nothing: try the page.
-            match scan::probe(&l.url) {
+            match scan::probe(&l.url, &CancelToken::none()) {
                 Ok(sc) if !sc.options.is_empty() => Ok(Source::Scan(sc)),
                 _ => Err(friendly(e, l)),
             }
@@ -829,24 +848,31 @@ fn music_link(cli: &Cli, yt: &YtDlp, l: &SharedLink) -> Result<Source> {
         cli.quiet,
     );
     let res = (|| -> Result<Source> {
-        let search = yt
-            .json(
-                &music::search_url(&meta),
-                &[
-                    "--flat-playlist",
-                    "--yes-playlist",
-                    "--playlist-items",
-                    "1-10",
-                ],
-            )
-            .map_err(|e| friendly(e, l).context("YouTube Music search failed"))?;
+        let search = ytdlp_json(
+            yt,
+            &music::search_url(&meta),
+            &[
+                "--flat-playlist",
+                "--yes-playlist",
+                "--playlist-items",
+                "1-10",
+            ],
+            l,
+        )
+        .map_err(|e| friendly(e, l).context("YouTube Music search failed"))?;
         let cands = music::candidates(&search, &meta, 4)?;
         sp.set_message(format!("Checking {} versions found…", cands.len()));
         // Extracted in parallel: each candidate costs one yt-dlp run.
         let infos: Vec<Info> = std::thread::scope(|s| {
             let hs: Vec<_> = cands
                 .iter()
-                .map(|c| s.spawn(move || yt.json(c, &[]).and_then(|j| ytdlp::parse(&j)).ok()))
+                .map(|c| {
+                    s.spawn(move || {
+                        ytdlp_json(yt, c, &[], l)
+                            .and_then(|j| ytdlp::parse(&j))
+                            .ok()
+                    })
+                })
                 .collect();
             hs.into_iter()
                 .filter_map(|h| h.join().ok().flatten())
@@ -904,7 +930,14 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
                     src.duration,
                 )
             } else {
-                sc.options.clone()
+                // The CLI shows "720p · 1.5 Mbps", without the web's "HLS ".
+                let mut o = sc.options.clone();
+                for x in &mut o {
+                    if let Some(l) = x.label.strip_prefix("HLS ") {
+                        x.label = l.to_string();
+                    }
+                }
+                o
             };
             (
                 if sc.title.is_empty() {
@@ -978,7 +1011,7 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
                 Some(d) => d.clone(),
                 // Music goes where the command runs, videos to ~/Videos/DownVid.
                 None if audio => std::env::current_dir().context("reading the current folder")?,
-                None => names::video_dir(),
+                None => paths::video_dir(),
             };
             fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
             let name = match &meta {
@@ -997,21 +1030,14 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
     }
 
     // Intermediate files live in the cache, not next to the output.
-    let parts = names::parts_dir(&out);
+    let parts = paths::parts_dir(&out);
     match (opt.kind, &ff) {
         (Kind::Mp4, _) => {
             let pb = ui::bytes_bar(cli.quiet);
             let file = parts.join("file");
-            download::download_file(
-                &FileJob {
-                    url: &opt.url,
-                    headers: &opt.headers,
-                    dst: &file,
-                    chunk_size: opt.chunk_size,
-                    connections: cli.connections,
-                },
-                &pb,
-            )?;
+            meter::track(&pb, Unit::Bytes, &|_| {}, |p| {
+                fetch(&opt, &opt.url, &file, cli.connections, false, p)
+            })?;
             pb.finish_and_clear();
             finish_into(&file, &out)?;
         }
@@ -1160,7 +1186,33 @@ fn finish_into(tmp_out: &Path, out: &Path) -> Result<()> {
     r
 }
 
-fn run_merge(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Path) -> Result<()> {
+/// Downloads one stream of an option into `dst` (resumable), counting
+/// into `p`.
+fn fetch(
+    o: &DlOption,
+    url: &str,
+    dst: &Path,
+    connections: usize,
+    keep_done: bool,
+    p: &dvcore::Progress,
+) -> Result<u64> {
+    let opts = DownloadOptions {
+        connections,
+        chunk_size: o.chunk_size,
+        keep_done,
+        ..DownloadOptions::default()
+    };
+    Ok(net::download_file(
+        url,
+        &o.request_headers(),
+        dst,
+        p,
+        &opts,
+        &CancelToken::none(),
+    )?)
+}
+
+fn run_merge(cli: &Cli, o: &DlOption, ff: &Ffmpeg, parts: &Path, out: &Path) -> Result<()> {
     fs::create_dir_all(parts)?;
     let video = parts.join("video");
     let audio = parts.join("audio");
@@ -1171,36 +1223,18 @@ fn run_merge(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &P
     } else {
         cli.connections
     };
-    std::thread::scope(|s| -> Result<()> {
-        let a = o.audio_url.as_ref().map(|au| {
-            let (pb, audio) = (&pb, &audio);
-            s.spawn(move || {
-                download::download_file(
-                    &FileJob {
-                        url: au,
-                        headers: &o.headers,
-                        dst: audio,
-                        chunk_size: o.chunk_size,
-                        connections: conns,
-                    },
-                    pb,
-                )
-            })
-        });
-        download::download_file(
-            &FileJob {
-                url: &o.url,
-                headers: &o.headers,
-                dst: &video,
-                chunk_size: o.chunk_size,
-                connections: conns,
-            },
-            &pb,
-        )?;
-        if let Some(a) = a {
-            a.join().map_err(|_| anyhow!("audio download failed"))??;
-        }
-        Ok(())
+    meter::track(&pb, Unit::Bytes, &|_| {}, |p| {
+        std::thread::scope(|s| -> Result<()> {
+            let a = o.audio_url.as_ref().map(|au| {
+                let audio = &audio;
+                s.spawn(move || fetch(o, au, audio, conns, true, p))
+            });
+            fetch(o, &o.url, &video, conns, true, p)?;
+            if let Some(a) = a {
+                a.join().map_err(|_| anyhow!("audio download failed"))??;
+            }
+            Ok(())
+        })
     })?;
     pb.finish_and_clear();
     let sp = ui::step_spinner("Merging video and audio…".into(), cli.quiet);
@@ -1210,13 +1244,19 @@ fn run_merge(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &P
     } else {
         vec![&video]
     };
-    let r = ff.copy_to_mp4(&inputs, &tmp_out);
+    let mut r = ff.copy_to_mp4(&inputs, &tmp_out, &CancelToken::none());
+    if r.is_err() && inputs.len() == 2 {
+        // The built-in remuxer handles MP4/M4A inputs without ffmpeg.
+        if media::merge(&video, &audio, &tmp_out, &CancelToken::none()).is_ok() {
+            r = Ok(());
+        }
+    }
     sp.finish_and_clear();
     r?;
     finish_into(&tmp_out, out)
 }
 
-fn run_hls(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Path) -> Result<()> {
+fn run_hls(cli: &Cli, o: &DlOption, ff: &Ffmpeg, parts: &Path, out: &Path) -> Result<()> {
     let pb = ui::bar(
         cli.quiet,
         &format!(
@@ -1224,23 +1264,35 @@ fn run_hls(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Pat
             ERR.dim("ETA")
         ),
     );
-    let fetched = hls::download(
-        &o.url,
-        o.audio_url.as_deref(),
-        &o.headers,
-        parts,
-        cli.connections,
-        &pb,
-    )?;
-    pb.finish_and_clear();
-    let sp = ui::step_spinner("Copying into MP4…".into(), cli.quiet);
     let tmp_out = parts.join("out.mp4");
-    let mut inputs: Vec<&Path> = vec![&fetched.video];
-    if let Some(a) = &fetched.audio {
-        inputs.push(a);
+    let mut req = hls::HlsRequest::new(
+        &o.url,
+        &tmp_out,
+        parts.join("segments"),
+        &dvcore::Limits::default(),
+    );
+    req.audio_url = o.audio_url.clone();
+    req.headers = o.request_headers();
+    req.ffmpeg = Some(ff.clone());
+    req.connections = cli.connections;
+    // When the segments are in, the bar gives way to a spinner.
+    let sp: std::sync::Mutex<Option<ProgressBar>> = std::sync::Mutex::new(None);
+    let on_phase = |ph: dvcore::Phase| {
+        if ph == dvcore::Phase::Muxing {
+            pb.finish_and_clear();
+            *sp.lock().unwrap() = Some(ui::step_spinner("Copying into MP4…".into(), cli.quiet));
+        }
+    };
+    let r = meter::track(&pb, Unit::Segments, &on_phase, |p| {
+        hls::download(&req, p, &CancelToken::none())
+    });
+    pb.finish_and_clear();
+    if let Some(sp) = sp.lock().unwrap().take() {
+        sp.finish_and_clear();
     }
-    let r = ff.copy_to_mp4(&inputs, &tmp_out);
-    sp.finish_and_clear();
+    if let Some(w) = &r.as_ref().ok().and_then(|r| r.warning.clone()) {
+        ui::warning(w);
+    }
     r?;
     finish_into(&tmp_out, out)
 }
@@ -1251,7 +1303,7 @@ fn run_hls(cli: &Cli, o: &DlOption, ff: &ffmpeg::FFmpeg, parts: &Path, out: &Pat
 fn run_audio(
     cli: &Cli,
     o: &DlOption,
-    ff: &ffmpeg::FFmpeg,
+    ff: &Ffmpeg,
     meta: &Meta,
     parts: &Path,
     out: &Path,
@@ -1275,16 +1327,9 @@ fn run_audio(
             Ok(Some(cover_path.clone()))
         });
         if !o.source_hls {
-            download::download_file(
-                &FileJob {
-                    url: &o.url,
-                    headers: &o.headers,
-                    dst: &src,
-                    chunk_size: o.chunk_size,
-                    connections: cli.connections,
-                },
-                &pb,
-            )?;
+            meter::track(&pb, Unit::Bytes, &|_| {}, |p| {
+                fetch(o, &o.url, &src, cli.connections, true, p)
+            })?;
         }
         Ok(cover
             .join()
@@ -1325,7 +1370,7 @@ fn run_audio(
         } else {
             o.duration
         },
-        headers: o.headers.clone(),
+        headers: o.request_headers(),
     };
     let label = if spec.quality == AudioQuality::Copy {
         "Tagging   "
@@ -1338,7 +1383,7 @@ fn run_audio(
     );
     cb.set_length(1000);
     let tmp_out = parts.join(format!("out.{}", spec.format.ext()));
-    ff.encode_audio(&input, &spec, &tmp_out, |p| {
+    ff.encode_audio(&input, &spec, &tmp_out, &CancelToken::none(), &mut |p| {
         cb.set_position((p * 1000.0) as u64)
     })
     .context("audio conversion")?;
@@ -1390,7 +1435,7 @@ mod tests {
 
     #[test]
     fn audio_choice() {
-        let info = ytdlp::parse(include_bytes!("../tests/fixtures/youtube.json")).unwrap();
+        let info = ytdlp::parse(include_bytes!("../crates/dvcore/testdata/youtube.json")).unwrap();
         let opts = ytdlp::audio_options(&info);
         let cli = Cli::try_parse_from(["downvid", "--audio-format", "mp3", "u"]).unwrap();
         assert_eq!(

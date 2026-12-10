@@ -269,30 +269,41 @@ yt-dlp now.
 ### Architecture
 
 DownVid CLI is the Android app's pipeline without the Android parts. The
-app's Go core (page scan, option building, downloads, HLS, muxing, music
-metadata) is ported to Rust; yt-dlp still only **extracts** (`-J`), and
-DownVid downloads the media itself.
+repository is a Cargo workspace: the `downvid` CLI on top of **dvcore**
+(`crates/dvcore`), the download engine shared with the web server and the
+Android app. yt-dlp still only **extracts** (`-J`); dvcore downloads the
+media itself and assembles MP4 files, with ffmpeg when it is there and
+with its own pure Rust remuxer when it is not.
 
 ```
-┌──────────────────────────── downvid (Rust) ─────────────────────────────┐
-│ main      CLI (clap), pipeline, option choice, progress (indicatif)     │
-│ link      link classification: platform, music links                    │
-│ ytdlp     yt-dlp JSON → options, audio options, friendly errors         │
-│ music     tags (iTunes/Deezer), Spotify/Deezer/Apple → YouTube Music    │
-│ ytmusic   YouTube Music search: songs, albums, years (InnerTube)        │
-│ scan      generic page scan: tags, metadata, scripts, iframes           │
-│ hls       m3u8 parser, parallel segments, AES-128                       │
-│ download  parallel, resumable Range downloads                           │
-│ ffmpeg    stream copy into MP4, audio copy/encode + tags + cover        │
+┌─────────────────────────── downvid (CLI, Rust) ─────────────────────────┐
+│ main      CLI (clap), pipeline, option choice                           │
+│ ui/meter  colors, progress bars (indicatif) fed by dvcore's counters    │
 │ tools     managed yt-dlp / JavaScript runtime / ffmpeg                  │
-│ net       HTTP (ureq + rustls), retries                                 │
+│ paths     output and cache folders                                      │
+└────────────────────────────────┬────────────────────────────────────────┘
+┌────────────────────────── dvcore (library) ─────────────────────────────┐
+│ engine    link → options: platforms, URL guard, extractor order         │
+│ ytdlp     yt-dlp runner (limit, timeout, cancel), JSON → options        │
+│ scan      generic page scan: tags, metadata, scripts, iframes           │
+│ instagram, tweet       Instagram/Threads and X without yt-dlp           │
+│ music, ytmusic         tags (iTunes/Deezer), music links, YouTube Music │
+│ net       HTTP (ureq + rustls), guard, parallel resumable downloads     │
+│ hls       m3u8 parser, parallel segments, AES-128, MP4 assembly         │
+│ media     built-in MP4 remuxer (TS, fMP4, ADTS, merge, tags), ffmpeg   │
+│ jobs      queue: states, events, pause/resume, persistence              │
+│ config, cancel, progress, process      limits and control              │
 └───────────┬───────────────────────────────┬─────────────────────────────┘
             │ child processes               │ HTTPS
             ▼                               ▼
    yt-dlp (+ Deno/Node/Bun/QuickJS)    media CDNs, YouTube Music search,
-   ffmpeg                              iTunes Search API, Deezer API,
+   ffmpeg (optional)                   iTunes Search API, Deezer API,
                                        GitHub (tool downloads)
 ```
+
+dvcore's API is blocking and documented (`cargo doc -p dvcore --open`);
+see [`crates/dvcore/README.md`](crates/dvcore/README.md) for how a server
+or the Android app uses it.
 
 ### From a link to a file
 
@@ -340,7 +351,7 @@ are hidden when the page has a real video.
 
 ### Searching YouTube Music
 
-`downvid music -s` (`src/ytmusic.rs`) calls the InnerTube API that
+`downvid music -s` (`crates/dvcore/src/ytmusic.rs`) calls the InnerTube API that
 music.youtube.com itself uses (`WEB_REMIX` client), with the page's "Songs"
 filter: one request returns 20 songs with title, artists, album, duration,
 play count and the explicit badge; continuation tokens bring more pages
@@ -363,7 +374,7 @@ tags, ffmpeg).
   runtime: Deno (yt-dlp's default), Node.js ≥ 20 or Bun from the `PATH`,
   otherwise DownVid downloads [QuickJS-ng](https://github.com/quickjs-ng/quickjs)
   (2 MB) — the Android app uses QuickJS too.
-- `src/ytdlp.rs` turns yt-dlp's JSON into options: one per height,
+- `crates/dvcore/src/ytdlp.rs` turns yt-dlp's JSON into options: one per height,
   preferring H.264 up to 1080p (plays everywhere), VP9 above, direct HTTPS
   over HLS (faster), the best AAC audio for merges, and watermark-free
   copies; formats with DRM, storyboards, DASH segment lists and DRC audio
@@ -373,36 +384,43 @@ tags, ffmpeg).
 
 ### Downloading and muxing
 
-- **Direct files** (`src/download.rs`): files of 2 MB or more on servers
-  that accept ranges are cut into chunks that N connections take from a
-  shared queue, so every connection stays busy until the end. Each chunk is
-  capped at yt-dlp's `http_chunk_size` (10 MB for YouTube, which throttles
-  larger ranges). A dropped connection resumes from the exact byte (6
-  attempts with backoff); signed links that expire (HTTP 401/403/404/410)
-  stop the download with a hint to run the command again. Finished chunks
-  are recorded in `<file>.part.dvstate`, so the next run continues from
-  there. All intermediate files live in a folder of DownVid's cache
+- **Direct files** (`dvcore::net::download_file`): files of 2 MB or more on
+  servers that accept ranges are split among N connections (`-c`, 8 by
+  default, at most 16). A connection that finishes takes over half of the
+  largest range left, and one much slower than the others is reopened, so
+  every connection stays busy until the end. Each request is capped at
+  yt-dlp's `http_chunk_size` (10 MB for YouTube, which throttles larger
+  ranges). Connections the server refuses (HTTP 429/503/403 while others
+  work) are dropped instead of failing the download. Data goes straight to
+  its place in the file through fixed buffers. Signed links that expire
+  (HTTP 401/403/404/410) stop the download with a hint to run the command
+  again. Progress is recorded in `<file>.dvstate`, so the next run continues
+  from there. All intermediate files live in a folder of DownVid's cache
   (`~/.cache/downvid/parts/<hash of the output path>`), so they never
   clutter the output folder and the same command finds them again; the
   finished file is then moved (or copied, across drives) into place.
 - **Separate video + audio** ("merge"): both streams download in parallel,
-  then `ffmpeg -c copy -movflags +faststart` joins them into an MP4.
-- **HLS** (`src/hls.rs`): segments are fetched in parallel, AES-128 segments
-  decrypted (IV from the playlist or the media sequence number), byte-range
-  segments and fMP4 init sections supported; separate audio renditions are
-  downloaded too. Each rendition is joined and ffmpeg copies them into an
-  MP4. Segments already on disk are reused after an interruption.
+  then `ffmpeg -c copy -movflags +faststart` joins them into an MP4 (the
+  built-in remuxer when ffmpeg fails).
+- **HLS** (`dvcore::hls`): segments are fetched in parallel and streamed to
+  disk, AES-128 segments decrypted (IV from the playlist or the media
+  sequence number), byte-range segments and fMP4 init sections supported;
+  separate audio renditions are downloaded too. ffmpeg reads the video
+  rendition through a pipe and copies it with the audio into an MP4; when
+  ffmpeg is missing or fails, dvcore's remuxer does it (MPEG-TS with H.264,
+  H.265, AAC or MP3; fMP4; packed AAC audio). Segments already on disk are
+  reused after an interruption.
 
 ### Audio only
 
-- Options (`audio_options` in `src/ytdlp.rs`): **M4A original** (the AAC
+- Options (`audio_options` in `crates/dvcore/src/ytdlp.rs`): **M4A original** (the AAC
   stream copied as is — instant and lossless), **MP3 320** and **MP3 V0**
   encoded from the best source (usually Opus); MP3 sources are copied.
   Sites without separate audio (TikTok, Instagram) use the audio track of
   the smallest video.
 - One ffmpeg pass converts/copies, embeds the cover (16:9 thumbnails are
   center-cropped to a square, up to 1000 px) and writes the tags.
-- **Metadata** (`src/music.rs`): YouTube Music's track/artist/album when
+- **Metadata** (`crates/dvcore/src/music/`): YouTube Music's track/artist/album when
   present; otherwise the cleaned title ("(Official Video)", "[Lyrics]"…
   removed) split as "Artist - Title". **iTunes and Deezer are queried in
   parallel** and a result is accepted only if the duration matches within
@@ -437,6 +455,7 @@ needed: TLS is rustls with *ring*.
 cargo build --release              # target/release/downvid
 cargo run -- tools                 # run from source
 DV_VERSION=1.2.3 cargo build --release   # version shown by --version (CI sets it from the tag)
+cargo doc -p dvcore --open         # the engine's API
 ```
 
 Static Linux binaries, as released:
@@ -450,17 +469,30 @@ cargo build --release --target x86_64-unknown-linux-musl
 Windows: `cargo build --release` with the MSVC toolchain (Visual Studio
 Build Tools).
 
+dvcore for Android (the app's JNI library builds on it):
+
+```bash
+rustup target add aarch64-linux-android
+NDK=~/Android/Sdk/ndk/<version>/toolchains/llvm/prebuilt/linux-x86_64/bin
+CC_aarch64_linux_android=$NDK/aarch64-linux-android24-clang \
+  cargo check -p dvcore --target aarch64-linux-android
+```
+
 ## Testing
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test                         # offline: option selection, playlists, tags, page scan,
-                                   # the parallel downloader against a local server, CLI
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace             # offline: option selection, playlists, tags, page scan,
+                                   # downloads and HLS against a local server, the job
+                                   # queue, the remuxer (inputs made with ffmpeg), CLI
 ```
 
+The remuxer's tests make their inputs with ffmpeg and check the results with
+ffprobe; without them they pass without checking anything.
+
 Tests that reach the network are ignored by default. The first one is the
-project's first test — the YouTube Music song
+project's first test, the YouTube Music song
 [`dyVCd0MkCcw`](https://music.youtube.com/watch?v=dyVCd0MkCcw), which must
 come out as an M4A with the original AAC stream, tags and a square cover:
 
@@ -477,21 +509,30 @@ cargo run --release -- -o /tmp/dv https://test-streams.mux.dev/x36xhzz/x36xhzz.m
 cargo run --release -- -l https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV
 ```
 
+Benchmark of the downloaders (a direct file or an HLS playlist, comparable
+to the Go core's `dvcli bench`; `--no-ffmpeg` uses the built-in remuxer):
+
+```bash
+cargo run --release -p dvcore --example bench -- <url> [runs] [connections] [--no-ffmpeg]
+```
+
 ## Releases and CI
 
 `.github/workflows/ci.yml`:
 
 - **Every push and pull request**: `cargo fmt --check` (Linux),
-  `cargo clippy -D warnings` and `cargo test` on **Linux and Windows**, the
+  `cargo clippy -D warnings` and `cargo test` for the whole workspace on
+  **Linux and Windows** (Linux with ffmpeg, for the remuxer's tests), a
+  check of dvcore for Android (aarch64), the
   network tests (they start from a clean machine, so DownVid downloads its
   yt-dlp as on a user's first run; YouTube may ask CI machines for a bot
   check, so they cannot fail the workflow), and release
   builds of every platform, uploaded as workflow artifacts.
 - **Tags `v*`** (e.g. `v0.1.0`): builds `downvid-linux-x86_64.tar.gz`,
   `downvid-linux-aarch64.tar.gz` (static musl binaries) and
-  `downvid-windows-x86_64.zip` — the same names in every release, so
+  `downvid-windows-x86_64.zip` (the same names in every release, so
   `releases/latest/download/<file>` always serves the newest one; the
-  version is in each file's label and in `downvid --version` — with
+  version is in each file's label and in `downvid --version`), with
   SHA-256 checksums, and publishes a GitHub Release whose notes are the
   matching section of [`CHANGELOG.md`](CHANGELOG.md) (GitHub's generated
   notes when there is none). Tags with a suffix (`v1.0.0-beta.1`) become
@@ -509,24 +550,31 @@ progress).
 ## Project layout
 
 ```
-src/
-  main.rs        CLI, pipeline (extract → options → download → ffmpeg), output
+src/                 the downvid CLI
+  main.rs        CLI, pipeline (extract → options → download → MP4), output
   ui.rs          terminal colors, progress bars and spinners, --help styles
-  link.rs        link classification (platforms, music links)
-  ytdlp.rs       yt-dlp runner, JSON → options, audio options, error messages
-  music.rs       tags via iTunes/Deezer, music-service links, YouTube Music matching
-  scan.rs        generic page scan and candidate resolution
-  hls.rs         m3u8 parser, segment downloader, AES-128
-  download.rs    parallel, resumable Range downloads
-  ffmpeg.rs      ffmpeg invocations (copy into MP4, audio pass)
+  meter.rs       dvcore's progress counters shown as indicatif bars
+  paths.rs       output and cache folders
   tools.rs       managed yt-dlp, JavaScript runtime and ffmpeg
-  ytmusic.rs     YouTube Music search (downvid music -s)
-  names.rs       output folders, file names valid on Linux and Windows
-  model.rs       the download option shared by every extractor
-  net.rs         HTTP agent, probes, retries
+crates/dvcore/       the download engine (library)
+  src/engine/    link → options (platforms, URL guard, extractor order)
+  src/ytdlp.rs   yt-dlp runner, JSON → options, audio options, error messages
+  src/scan.rs    generic page scan and candidate resolution
+  src/instagram/ Instagram and Threads
+  src/tweet.rs   X (Twitter)
+  src/music/     tags via iTunes/Deezer, music-service links, YouTube Music matching, clips
+  src/ytmusic.rs YouTube Music search (downvid music -s)
+  src/net/       HTTP agent, address guard, probes, retries, parallel ranged downloads
+  src/hls/       m3u8 parser, segment downloader, AES-128, MP4 assembly
+  src/media/     built-in MP4 remuxer (MP4 boxes, MPEG-TS, codecs) and ffmpeg calls
+  src/jobs/      download queue with persistence and change tracking
+  src/config.rs  Limits; cancel.rs, progress.rs, process.rs: control
+  src/model.rs   the download option shared by every extractor
+  src/names.rs   file names valid on Linux and Windows
+  examples/bench.rs   downloader benchmark
+  testdata/      yt-dlp, Instagram, Threads and X JSON used by the unit tests
 tests/
   music_download.rs   end-to-end tests (network ones ignored by default)
-  fixtures/           yt-dlp JSON used by the unit tests
 install.sh           one-line installer for Linux
 install.ps1          one-line installer for Windows (PowerShell)
 scripts/changelog_section.sh   prints a CHANGELOG section (release notes)

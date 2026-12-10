@@ -4,25 +4,35 @@
 
 use std::sync::LazyLock;
 
-use anyhow::{Result, anyhow, bail};
+use crate::error::{Result, bail, err};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::net;
 
-/// Written into the audio file's tags.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Written into the audio file's tags (the Go cores' `music.Meta` JSON).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Meta {
+    /// Track title.
     pub title: String,
+    /// Main artist(s).
     pub artist: String,
+    /// Album.
     pub album: String,
+    /// Album artist.
     pub album_artist: String,
+    /// Release year (or date).
     pub year: String,
+    /// Track number (0 = unknown).
     pub track: u32,
+    /// Seconds.
     pub duration: f64,
+    /// ISRC code, when the catalog gives one.
     pub isrc: String,
+    /// Cover image URL.
     pub cover_url: String,
     /// False for video thumbnails (16:9): they get center-cropped.
     pub cover_square: bool,
@@ -73,17 +83,28 @@ impl Meta {
     }
 }
 
-/// What the extractor (yt-dlp) knows about a video.
-#[derive(Debug, Clone, Default)]
+/// What the extractor (yt-dlp) knows about a video (the Go cores'
+/// `music.Basic` JSON).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Basic {
+    /// Video title.
     pub title: String,
+    /// `track` field (music videos).
     pub track: String,
+    /// `artist` field.
     pub artist: String,
+    /// `album` field.
     pub album: String,
+    /// Release year (0 = unknown).
     pub release_year: u32,
+    /// Channel or uploader.
     pub uploader: String,
+    /// Seconds.
     pub duration: f64,
+    /// Thumbnail URL.
     pub thumbnail: String,
+    /// The thumbnail is square (an album cover).
     pub thumb_square: bool,
     /// The link is a music service (YouTube Music, SoundCloud), so "Artist -
     /// Title" in the title is trusted even without a catalog match.
@@ -95,20 +116,20 @@ static NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\s*[\(\[【](?:official\s*)?(?:music\s*)?(?:video|audio|clip|visualizer|lyrics?|lyric\s*video|letra|legendado|tradução|traducao|hd|hq|4k|1080p|720p|remastered\s*\d*|videoclipe|ao vivo oficial|official)[^\)\]】]*[\)\]】]").unwrap()
 });
 static TRAIL_NOISE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\s*[-–|]\s*(?:official\s*(?:music\s*)?video|lyrics?|audio|videoclipe oficial|clipe oficial)\s*$").unwrap()
+    Regex::new(r"(?i)\s*[-\x{2013}|]\s*(?:official\s*(?:music\s*)?video|lyrics?|audio|videoclipe oficial|clipe oficial)\s*$").unwrap()
 });
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 
-/// Removes "(Official Video)", "[Lyrics]", "| Audio" and the like.
+/// Removes "(Official Video)", "\[Lyrics\]", "| Audio" and the like.
 pub fn clean_title(s: &str) -> String {
     let s = NOISE.replace_all(s, "");
     let s = TRAIL_NOISE.replace_all(&s, "");
     SPACES.replace_all(&s, " ").trim().to_string()
 }
 
-/// Splits "Artist - Title" (also –, —, |).
+/// Splits "Artist - Title" (also with an en dash, an em dash or "|").
 pub fn split_artist_title(s: &str) -> Option<(String, String)> {
-    for sep in [" - ", " – ", " — ", " | "] {
+    for sep in [" - ", " \u{2013} ", " \u{2014} ", " | "] {
         if let Some((a, t)) = s.split_once(sep)
             && !a.trim().is_empty()
             && !t.trim().is_empty()
@@ -369,10 +390,13 @@ fn deezer_match(m: &Meta) -> Result<Option<Meta>> {
     struct Search {
         data: Vec<DeezerTrack>,
     }
-    let res: Search = net::get_json(&format!(
-        "https://api.deezer.com/search?limit=10&q={}",
-        enc(&query_of(m))
-    ))?;
+    let res: Search = net::get_json(
+        &format!(
+            "https://api.deezer.com/search?limit=10&q={}",
+            enc(&query_of(m))
+        ),
+        &net::Headers::new(),
+    )?;
     let mut best: Option<&DeezerTrack> = None;
     let mut best_score = 0.0;
     for t in &res.data {
@@ -389,8 +413,10 @@ fn deezer_match(m: &Meta) -> Result<Option<Meta>> {
         return Ok(None);
     };
     // The search result lacks track number / release date.
-    let full: Result<DeezerTrack> =
-        net::get_json(&format!("https://api.deezer.com/track/{}", best.id));
+    let full: Result<DeezerTrack> = net::get_json(
+        &format!("https://api.deezer.com/track/{}", best.id),
+        &net::Headers::new(),
+    );
     Ok(Some(match full {
         Ok(f) if f.id != 0 => f.meta(),
         _ => best.meta(),
@@ -440,10 +466,13 @@ fn itunes_match(m: &Meta) -> Result<Option<Meta>> {
     if m.title.is_empty() {
         return Ok(None);
     }
-    let r: ItunesResults = net::get_json(&format!(
-        "https://itunes.apple.com/search?entity=song&limit=10&term={}",
-        enc(&query_of(m))
-    ))?;
+    let r: ItunesResults = net::get_json(
+        &format!(
+            "https://itunes.apple.com/search?entity=song&limit=10&term={}",
+            enc(&query_of(m))
+        ),
+        &net::Headers::new(),
+    )?;
     let mut best: Option<&ItunesTrack> = None;
     let mut best_score = 0.0;
     for t in &r.results {
@@ -503,11 +532,11 @@ fn from_spotify(id: &str) -> Result<Meta> {
         &net::Headers::new(),
         4 << 20,
     )
-    .map_err(|e| anyhow!("spotify: {e}"))?;
+    .map_err(|e| err!("spotify: {e}"))?;
     let page = String::from_utf8_lossy(&body);
     let data = NEXT_DATA
         .captures(&page)
-        .ok_or_else(|| anyhow!("spotify: page without track data"))?;
+        .ok_or_else(|| err!("spotify: page without track data"))?;
     let v: serde_json::Value = serde_json::from_str(&data[1])?;
     let e = &v["props"]["pageProps"]["state"]["data"]["entity"];
     let name = e["name"].as_str().unwrap_or_default();
@@ -552,8 +581,11 @@ fn from_spotify(id: &str) -> Result<Meta> {
 }
 
 fn from_deezer(id: &str) -> Result<Meta> {
-    let t: DeezerTrack = net::get_json(&format!("https://api.deezer.com/track/{id}"))
-        .map_err(|_| anyhow!("deezer: track {id} not found"))?;
+    let t: DeezerTrack = net::get_json(
+        &format!("https://api.deezer.com/track/{id}"),
+        &net::Headers::new(),
+    )
+    .map_err(|_| err!("deezer: track {id} not found"))?;
     if t.id == 0 {
         bail!("deezer: track {id} not found");
     }
@@ -561,13 +593,16 @@ fn from_deezer(id: &str) -> Result<Meta> {
 }
 
 fn from_itunes(id: &str) -> Result<Meta> {
-    let r: ItunesResults = net::get_json(&format!("https://itunes.apple.com/lookup?id={id}"))
-        .map_err(|e| anyhow!("apple music: {e}"))?;
+    let r: ItunesResults = net::get_json(
+        &format!("https://itunes.apple.com/lookup?id={id}"),
+        &net::Headers::new(),
+    )
+    .map_err(|e| err!("apple music: {e}"))?;
     r.results
         .iter()
         .find(|t| t.kind == "song")
         .map(ItunesTrack::meta)
-        .ok_or_else(|| anyhow!("apple music: track not found"))
+        .ok_or_else(|| err!("apple music: track not found"))
 }
 
 /// A YouTube Music "songs" search for the track (run it flat).
@@ -674,7 +709,7 @@ mod tests {
     #[test]
     fn splits_artist_and_title() {
         assert_eq!(
-            split_artist_title("Daft Punk – One More Time"),
+            split_artist_title("Daft Punk \u{2013} One More Time"),
             Some(("Daft Punk".into(), "One More Time".into()))
         );
         assert_eq!(split_artist_title("Just a title"), None);
@@ -831,3 +866,8 @@ mod tests {
         assert!(m.cover_square);
     }
 }
+
+pub mod clips;
+
+#[cfg(test)]
+mod extra_tests;

@@ -320,25 +320,35 @@ dependencies = [
 
 [[package]]
 name = "downvid"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
- "aes",
  "anyhow",
- "cbc",
  "clap",
  "console",
  "dirs",
+ "dvcore",
  "indicatif",
  "lzma-rs",
+ "serde",
+ "serde_json",
+ "tar",
+ "zip",
+]
+
+[[package]]
+name = "dvcore"
+version = "0.4.0"
+dependencies = [
+ "aes",
+ "cbc",
  "regex",
  "rustls",
  "serde",
  "serde_json",
- "tar",
+ "thiserror",
  "unicode-normalization",
  "ureq",
  "url",
- "zip",
 ]
 
 [[package]]

@@ -36,15 +36,45 @@ jobs:
 
       - name: Format
         if: runner.os == 'Linux'
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # Offline tests: option selection, playlists, metadata matching, the
-      # parallel downloader against a local server, CLI parsing.
+      # The built-in remuxer's tests make their inputs with ffmpeg (x264,
+      # x265) and check the results with ffprobe; without them they skip.
+      - name: Install ffmpeg
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
+
+      # Offline tests, both crates: option selection, playlists, metadata
+      # matching, the parallel and HLS downloaders against a local server,
+      # the job queue, the built-in remuxer, CLI parsing.
       - name: Tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
+
+  # dvcore is also built for Android (JNI library); this keeps it compiling
+  # for the phone target, ring's C code included.
+  android-check:
+    name: dvcore for Android (aarch64)
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-linux-android
+
+      - name: Check
+        run: |
+          export CC_aarch64_linux_android="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          cargo check -p dvcore --locked --target aarch64-linux-android
 
   # The real thing, starting with the project's first test (a YouTube Music
   # song saved as a tagged M4A). YouTube sometimes asks datacenter IPs for a

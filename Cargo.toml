@@ -1,11 +1,31 @@
-[package]
-name = "downvid"
-version = "0.3.0"
+[workspace]
+members = [".", "crates/dvcore"]
+resolver = "3"
+
+[workspace.package]
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Command-line downloader for videos and music from public links (YouTube, YouTube Music, TikTok, X, Instagram, SoundCloud, Spotify/Deezer/Apple Music matches, plain MP4/HLS pages)"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/reinanbr/downvid_cli"
+
+[workspace.dependencies]
+dvcore = { path = "crates/dvcore", version = "0.4.0" }
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+url = "2"
+
+[package]
+name = "downvid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command-line downloader for videos and music from public links (YouTube, YouTube Music, TikTok, X, Instagram, SoundCloud, Spotify/Deezer/Apple Music matches, plain MP4/HLS pages)"
 readme = "README.md"
 keywords = ["downloader", "youtube", "music", "hls", "cli"]
 categories = ["command-line-utilities", "multimedia"]
@@ -15,20 +35,14 @@ name = "downvid"
 path = "src/main.rs"
 
 [dependencies]
+dvcore.workspace = true
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
 console = { version = "0.16", default-features = false, features = ["ansi-parsing", "std"] }
 dirs = "6"
 indicatif = "0.18"
-regex = "1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-unicode-normalization = "0.1"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
-url = "2"
-aes = "0.8"
-cbc = "0.1"
+serde.workspace = true
+serde_json.workspace = true
 
 # Managed ffmpeg: the Linux builds are .tar.xz, the Windows builds .zip.
 [target.'cfg(unix)'.dependencies]
@@ -43,3 +57,8 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# The benchmark binary keeps its symbols readable for profiling.
+[profile.bench-release]
+inherits = "release"
+strip = false

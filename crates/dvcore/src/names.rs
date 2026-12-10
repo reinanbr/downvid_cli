@@ -1,19 +1,9 @@
-//! Output folders and file names that work on Linux and Windows.
+//! File names that work on Linux, Windows and Android, unique output
+//! paths, and folders for intermediate files.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-
-/// Videos → `~/Videos/DownVid` (the desktop counterpart of the app's
-/// `Movies/DownVid`). Music has no such folder: it is saved in the folder
-/// the command runs from.
-pub fn video_dir() -> PathBuf {
-    // Without XDG user dirs configured, the conventional ~/Videos.
-    dirs::video_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join("Videos")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("DownVid")
-}
 
 const RESERVED: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -83,20 +73,12 @@ pub fn unique_path(dir: &Path, name: &str, ext: &str) -> PathBuf {
     unreachable!()
 }
 
-/// Where unfinished downloads keep their intermediate files: DownVid's
-/// cache (`~/.cache/downvid/parts`, `%LOCALAPPDATA%\downvid\parts`), never
-/// the output folder. Not the temp folder: on many Linux systems it lives in
-/// memory and is emptied on reboot, which would lose big partial downloads.
-pub fn parts_root() -> PathBuf {
-    crate::tools::cache_dir().join("parts")
-}
-
 /// The folder holding a download's intermediate files, named after the
 /// output's full path: running the same command again (from the same
 /// folder) finds it and resumes.
-pub fn parts_dir(out: &Path) -> PathBuf {
+pub fn parts_dir(root: &Path, out: &Path) -> PathBuf {
     let full = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
-    parts_root().join(format!(
+    root.join(format!(
         "{:016x}",
         fnv1a(full.as_os_str().as_encoded_bytes())
     ))
@@ -110,13 +92,11 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Partial downloads not touched for this long are deleted.
-const STALE_PARTS: Duration = Duration::from_secs(7 * 24 * 3600);
-
-/// Deletes the intermediate files of downloads abandoned for over a week,
-/// so the cache does not grow out of sight.
-pub fn prune_parts() {
-    let Ok(entries) = fs::read_dir(parts_root()) else {
+/// Deletes the folders under `root` not touched for `older_than`
+/// (intermediate files of abandoned downloads), so a cache does not grow
+/// out of sight.
+pub fn prune_dirs(root: &Path, older_than: Duration) {
+    let Ok(entries) = fs::read_dir(root) else {
         return;
     };
     let now = SystemTime::now();
@@ -126,7 +106,7 @@ pub fn prune_parts() {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > STALE_PARTS);
+            .is_some_and(|age| age > older_than);
         if old && e.path().is_dir() {
             let _ = fs::remove_dir_all(e.path());
         }
@@ -189,16 +169,20 @@ mod tests {
     }
 
     #[test]
-    fn parts_live_in_the_cache_named_after_the_output() {
-        let a = parts_dir(Path::new("/a/b.mp4"));
-        assert_eq!(a.parent().unwrap(), parts_root());
+    fn parts_live_under_the_root_named_after_the_output() {
+        let root = Path::new("/cache/parts");
+        let a = parts_dir(root, Path::new("/a/b.mp4"));
+        assert_eq!(a.parent().unwrap(), root);
         assert!(!a.starts_with("/a"), "next to the output: {}", a.display());
         // The same output resumes in the same folder; another gets its own.
-        assert_eq!(a, parts_dir(Path::new("/a/b.mp4")));
-        assert_ne!(a, parts_dir(Path::new("/a/c.mp4")));
+        assert_eq!(a, parts_dir(root, Path::new("/a/b.mp4")));
+        assert_ne!(a, parts_dir(root, Path::new("/a/c.mp4")));
         // A relative output is the same file as its full path.
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(parts_dir(Path::new("x.m4a")), parts_dir(&cwd.join("x.m4a")));
+        assert_eq!(
+            parts_dir(root, Path::new("x.m4a")),
+            parts_dir(root, &cwd.join("x.m4a"))
+        );
         // Known FNV-1a values: the names must not change between versions.
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);

@@ -4,25 +4,56 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 /// Platforms with dedicated handling (routes, error messages, defaults).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Serializes as the web API's values (`"youtube"`, `"applemusic"`...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Platform {
+    /// youtube.com, youtu.be, music.youtube.com.
     YouTube,
+    /// instagram.com.
     Instagram,
+    /// threads.net, threads.com.
     Threads,
+    /// tiktok.com.
     TikTok,
+    /// kwai.com.
     Kwai,
+    /// x.com, twitter.com.
     X,
+    /// facebook.com, fb.watch.
     Facebook,
+    /// soundcloud.com.
     SoundCloud,
+    /// spotify.com (metadata only).
     Spotify,
+    /// deezer.com (metadata only).
     Deezer,
+    /// music.apple.com (metadata only).
     AppleMusic,
+    /// Any other site.
     Generic,
 }
 
 impl Platform {
+    /// Every platform with dedicated handling (the web API's `/v1/info`).
+    pub const ALL: [Platform; 11] = [
+        Platform::YouTube,
+        Platform::Instagram,
+        Platform::Threads,
+        Platform::TikTok,
+        Platform::Kwai,
+        Platform::X,
+        Platform::Facebook,
+        Platform::SoundCloud,
+        Platform::Spotify,
+        Platform::Deezer,
+        Platform::AppleMusic,
+    ];
+
+    /// The display name used in messages.
     pub fn label(self) -> &'static str {
         match self {
             Platform::YouTube => "YouTube",
@@ -39,12 +70,43 @@ impl Platform {
             Platform::Generic => "Link",
         }
     }
+
+    /// The API value (`"youtube"`, `"generic"`...).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::YouTube => "youtube",
+            Platform::Instagram => "instagram",
+            Platform::Threads => "threads",
+            Platform::TikTok => "tiktok",
+            Platform::Kwai => "kwai",
+            Platform::X => "x",
+            Platform::Facebook => "facebook",
+            Platform::SoundCloud => "soundcloud",
+            Platform::Spotify => "spotify",
+            Platform::Deezer => "deezer",
+            Platform::AppleMusic => "applemusic",
+            Platform::Generic => "generic",
+        }
+    }
+
+    /// Spotify/Deezer/Apple Music: their audio is DRM-protected, so only the
+    /// metadata is read and the same recording is found on YouTube Music.
+    pub fn is_music_service(self) -> bool {
+        matches!(
+            self,
+            Platform::Spotify | Platform::Deezer | Platform::AppleMusic
+        )
+    }
 }
 
+/// A link found in shared text.
 #[derive(Debug, Clone)]
 pub struct SharedLink {
+    /// The URL.
     pub url: String,
+    /// Its host, lowercase.
     pub host: String,
+    /// Its platform.
     pub platform: Platform,
 }
 
@@ -52,10 +114,7 @@ impl SharedLink {
     /// Spotify/Deezer/Apple Music: their audio is DRM-protected, so only the
     /// metadata is read and the same recording is found on YouTube Music.
     pub fn is_music_service(&self) -> bool {
-        matches!(
-            self.platform,
-            Platform::Spotify | Platform::Deezer | Platform::AppleMusic
-        )
+        self.platform.is_music_service()
     }
 
     /// Links about the song rather than the video default to audio only.
@@ -85,7 +144,7 @@ static HOST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^https?://(?:[^/?#@]*@)?(\[[^\]]+]|[^/?#:]+)").unwrap());
 
 /// The first http(s) URL in arbitrary text, e.g.
-/// "Olha isso https://youtu.be/abc?si=x !" -> https://youtu.be/abc?si=x.
+/// `"Olha isso https://youtu.be/abc?si=x !"` gives `https://youtu.be/abc?si=x`.
 /// A bare "youtu.be/abc" gets https:// added.
 pub fn parse(text: &str) -> Option<SharedLink> {
     let text = text.trim();
@@ -108,11 +167,13 @@ pub fn parse(text: &str) -> Option<SharedLink> {
     })
 }
 
+/// The lowercase host of an http(s) URL.
 pub fn host_of(url: &str) -> Option<String> {
     let h = HOST_RE.captures(url)?.get(1)?.as_str().to_lowercase();
     (!h.is_empty()).then_some(h)
 }
 
+/// The platform of a host (lookalike domains do not match).
 pub fn detect(host: &str) -> Platform {
     let h = host.to_lowercase();
     let is = |domain: &str| h == domain || h.ends_with(&format!(".{domain}"));

@@ -20,10 +20,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::ffmpeg::FFmpeg;
-use crate::net::{self, Headers};
+use dvcore::media::Ffmpeg as FFmpeg;
+use dvcore::net::{self, Headers};
+use dvcore::ytdlp::YtDlp;
+
 use crate::ui;
-use crate::ytdlp::YtDlp;
 
 const UPDATE_EVERY: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const EXE: &str = std::env::consts::EXE_SUFFIX;
@@ -167,7 +168,7 @@ fn fetch_to(url: &str, dst: &Path, what: &str, executable: bool, quiet: bool) ->
     if let Some(d) = dst.parent() {
         fs::create_dir_all(d)?;
     }
-    let mut resp = net::get_ok(url, &Headers::new())?;
+    let mut resp = net::get(url, &Headers::new())?;
     let len = resp
         .headers()
         .get("content-length")
@@ -333,15 +334,8 @@ pub fn ytdlp(opts: &ToolOptions, needs_js: bool) -> Result<YtDlp> {
         }
     };
 
-    let mut args: Vec<String> = vec![
-        "--no-playlist".into(),
-        "--socket-timeout".into(),
-        "20".into(),
-        "--no-progress".into(),
-    ];
-    let cache = cache_dir().join("yt-dlp");
-    args.push("--cache-dir".into());
-    args.push(cache.to_string_lossy().into_owned());
+    // dvcore adds -J, --no-playlist, --socket-timeout and the cache dir.
+    let mut args: Vec<String> = vec!["--no-progress".into()];
     if let Some(b) = &opts.cookies_from_browser {
         args.push("--cookies-from-browser".into());
         args.push(b.clone());
@@ -367,10 +361,12 @@ pub fn ytdlp(opts: &ToolOptions, needs_js: bool) -> Result<YtDlp> {
         args.push("--remote-components".into());
         args.push("ejs:github".into());
     }
-    Ok(YtDlp {
-        path,
-        base_args: args,
-    })
+    let mut y = YtDlp::new(path);
+    y.base_args = args;
+    y.cache_dir = Some(cache_dir().join("yt-dlp"));
+    // Playlists and music searches can take a while.
+    y.timeout = Duration::from_secs(30 * 60);
+    Ok(y)
 }
 
 // --------------------------------------------------------------- JS runtime
@@ -461,16 +457,16 @@ pub fn find_ffmpeg(opts: &ToolOptions) -> Option<PathBuf> {
 /// Locates ffmpeg, downloading a static build when there is none.
 pub fn ffmpeg(opts: &ToolOptions) -> Result<FFmpeg> {
     if let Some(path) = find_ffmpeg(opts) {
-        return Ok(FFmpeg { path });
+        return Ok(FFmpeg::new(path));
     }
     if opts.ffmpeg.is_some() || std::env::var_os("DOWNVID_FFMPEG").is_some() {
         bail!("the ffmpeg given with --ffmpeg/DOWNVID_FFMPEG was not found");
     }
     let _lock = install_lock()?;
     if let Some(path) = find_ffmpeg(opts) {
-        return Ok(FFmpeg { path }); // installed by another DownVid meanwhile
+        return Ok(FFmpeg::new(path)); // installed by another DownVid meanwhile
     }
-    install_ffmpeg(opts.quiet).map(|path| FFmpeg { path })
+    install_ffmpeg(opts.quiet).map(FFmpeg::new)
 }
 
 /// Downloads yt-dlp's FFmpeg build for this platform and keeps only ffmpeg

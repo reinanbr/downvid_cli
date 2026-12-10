@@ -1,28 +1,41 @@
-//! ffmpeg invocations: stream copy into MP4 (merges, HLS) and the audio
-//! pass (copy/encode + tags + square cover). Port of the app's Go `media`
-//! package.
+//! ffmpeg invocations (optional: the consumer gives the binary): stream
+//! copy into MP4 (merges, HLS) and the audio pass (copy/encode + tags +
+//! square cover). Port of the Go cores' `media/ffmpeg.go`.
 
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 
+use crate::cancel::CancelToken;
+use crate::error::{Error, Result};
 use crate::model::{AudioFormat, AudioQuality};
 use crate::net::Headers;
+use crate::process::{self, Feed};
 
-#[derive(Debug, Clone)]
-pub struct FFmpeg {
+/// Where ffmpeg is. On Android it is youtubedl-android's `libffmpeg.so` (an
+/// executable in `nativeLibraryDir`) whose shared libraries live in
+/// `library_path` (set as `LD_LIBRARY_PATH`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ffmpeg {
+    /// The executable.
     pub path: PathBuf,
+    /// Folder of its shared libraries, if not on the default path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_path: Option<PathBuf>,
 }
 
 /// An "audio only" output.
 #[derive(Debug, Clone)]
 pub struct AudioSpec {
+    /// M4A or MP3.
     pub format: AudioFormat,
+    /// Copy or encode.
     pub quality: AudioQuality,
     /// title, artist, album, album_artist, date, track
     pub tags: Vec<(&'static str, String)>,
+    /// Optional image (jpg/png/webp).
     pub cover: Option<PathBuf>,
     /// Center-crop the cover to a square (video thumbnails).
     pub crop_cover: bool,
@@ -32,27 +45,70 @@ pub struct AudioSpec {
     pub headers: Headers,
 }
 
-impl FFmpeg {
-    /// Joins the inputs (a video-only and an audio-only stream, or one
-    /// file in another container) into an MP4 without re-encoding.
-    pub fn copy_to_mp4(&self, inputs: &[&Path], out: &Path) -> Result<()> {
-        self.run(&copy_args(inputs, out))
+impl Ffmpeg {
+    /// An ffmpeg at `path`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Ffmpeg {
+            path: path.into(),
+            library_path: None,
+        }
     }
 
-    fn run(&self, args: &[String]) -> Result<()> {
+    /// The executable exists.
+    pub fn available(&self) -> bool {
+        !self.path.as_os_str().is_empty() && self.path.exists()
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.path);
+        if let Some(l) = &self.library_path {
+            c.env("LD_LIBRARY_PATH", l);
+        }
+        c
+    }
+
+    /// Joins the inputs (a video-only and an audio-only stream, or one
+    /// file in another container) into an MP4 without re-encoding.
+    pub fn copy_to_mp4(&self, inputs: &[&Path], out: &Path, cancel: &CancelToken) -> Result<()> {
+        let args = copy_args(
+            &inputs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            out,
+        );
+        self.run(&args, cancel, None)
+    }
+
+    /// [`copy_to_mp4`](Self::copy_to_mp4) whose first input is written by
+    /// `feed` into ffmpeg's standard input (`pipe:0`): an HLS rendition goes
+    /// straight from its segment files to ffmpeg, without being joined into
+    /// one more file first. `others` are files.
+    pub fn copy_feed_to_mp4(
+        &self,
+        feed: Feed,
+        others: &[&Path],
+        out: &Path,
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        let mut inputs = vec!["pipe:0".to_string()];
+        inputs.extend(others.iter().map(|p| p.to_string_lossy().into_owned()));
+        self.run(&copy_args(&inputs, out), cancel, Some(feed))
+    }
+
+    fn run(&self, args: &[String], cancel: &CancelToken, feed: Option<Feed>) -> Result<()> {
         debug_cmd(&self.path, args);
-        let out = Command::new(&self.path)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .with_context(|| format!("could not run {}", self.path.display()))?;
-        if !out.status.success() {
-            bail!(
+        let mut cmd = self.command();
+        cmd.args(args);
+        let out = match feed {
+            Some(f) => process::run_feed(&mut cmd, cancel, f)?,
+            None => process::run(&mut cmd, cancel, 1 << 20)?,
+        };
+        if !out.success() {
+            return Err(Error::Media(format!(
                 "ffmpeg failed: {}",
-                tail(&String::from_utf8_lossy(&out.stderr))
-            );
+                tail(&out.stderr)
+            )));
         }
         Ok(())
     }
@@ -64,27 +120,15 @@ impl FFmpeg {
         input: &str,
         spec: &AudioSpec,
         out: &Path,
-        mut progress: impl FnMut(f64),
+        cancel: &CancelToken,
+        progress: &mut dyn FnMut(f64),
     ) -> Result<()> {
         let args = audio_args(input, spec, out);
         debug_cmd(&self.path, &args);
-        let mut child = Command::new(&self.path)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("could not run {}", self.path.display()))?;
-        // stderr is drained on a thread so ffmpeg never blocks on it.
-        let mut stderr = child.stderr.take().unwrap();
-        let err_thread = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = stderr.read_to_string(&mut s);
-            s
-        });
+        let mut cmd = self.command();
+        cmd.args(&args);
         // -progress writes key=value lines; out_time_us is the position.
-        let stdout = child.stdout.take().unwrap();
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let o = process::run_lines(&mut cmd, cancel, &mut |line| {
             if let Some(v) = line.strip_prefix("out_time_us=")
                 && let Ok(us) = v.trim().parse::<i64>()
                 && us > 0
@@ -92,23 +136,21 @@ impl FFmpeg {
             {
                 progress((us as f64 / 1e6 / spec.duration).min(1.0));
             }
-        }
-        let status = child.wait()?;
-        let err = err_thread.join().unwrap_or_default();
-        if !status.success() {
-            bail!("ffmpeg failed: {}", tail(&err));
+        })?;
+        if !o.success() {
+            return Err(Error::Media(format!("ffmpeg failed: {}", tail(&o.stderr))));
         }
         Ok(())
     }
 
     /// `ffmpeg -version`'s first line.
     pub fn version(&self) -> Result<String> {
-        let out = Command::new(&self.path).arg("-version").output()?;
-        String::from_utf8_lossy(&out.stdout)
+        let o = process::run(self.command().arg("-version"), &CancelToken::new(), 1 << 20)?;
+        String::from_utf8_lossy(&o.stdout)
             .lines()
             .next()
             .map(|l| l.to_string())
-            .ok_or_else(|| anyhow!("no version output"))
+            .ok_or_else(|| Error::msg("no version output"))
     }
 }
 
@@ -122,11 +164,11 @@ fn base_args() -> Vec<String> {
         .to_vec()
 }
 
-fn copy_args(inputs: &[&Path], out: &Path) -> Vec<String> {
+fn copy_args(inputs: &[String], out: &Path) -> Vec<String> {
     let mut a = base_args();
     for i in inputs {
         a.push(s("-i"));
-        a.push(i.to_string_lossy().into_owned());
+        a.push(i.clone());
     }
     if inputs.len() == 2 {
         a.extend(["-map", "0:v:0", "-map", "1:a:0"].map(s));
@@ -141,10 +183,12 @@ fn copy_args(inputs: &[&Path], out: &Path) -> Vec<String> {
 fn audio_args(input: &str, spec: &AudioSpec, out: &Path) -> Vec<String> {
     let mut a = base_args();
     a.extend(["-progress", "pipe:1", "-nostats"].map(s));
-    if input.starts_with("http") && !spec.headers.is_empty() {
+    if input.starts_with("http") && spec.headers != Headers::default() {
         let h: String = spec
             .headers
+            .resolve(input)
             .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("Accept"))
             .map(|(k, v)| format!("{k}: {v}\r\n"))
             .collect();
         a.push(s("-headers"));
@@ -231,15 +275,12 @@ mod tests {
 
     #[test]
     fn copy_maps_two_inputs() {
-        let a = copy_args(
-            &[Path::new("v.mp4"), Path::new("a.m4a")],
-            Path::new("out.mp4"),
-        );
+        let a = copy_args(&["v.mp4".into(), "a.m4a".into()], Path::new("out.mp4"));
         let j = a.join(" ");
         assert!(j.contains(
             "-i v.mp4 -i a.m4a -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart -f mp4 out.mp4"
         ));
-        let a = copy_args(&[Path::new("x.webm")], Path::new("o.mp4"));
+        let a = copy_args(&["x.webm".into()], Path::new("o.mp4"));
         assert!(a.join(" ").contains("-map 0:v:0? -map 0:a:0?"));
     }
 
@@ -269,8 +310,7 @@ mod tests {
 
     #[test]
     fn mp3_v0_with_headers() {
-        let mut h = Headers::new();
-        h.insert("Referer".into(), "https://e.com/".into());
+        let h = Headers::new().with_referer("https://e.com/");
         let spec = AudioSpec {
             format: AudioFormat::Mp3,
             quality: AudioQuality::Mp3V0,
@@ -281,10 +321,9 @@ mod tests {
             headers: h,
         };
         let a = audio_args("https://e.com/a.m3u8", &spec, Path::new("o.mp3"));
-        assert_eq!(
-            a[a.iter().position(|x| x == "-headers").unwrap() + 1],
-            "Referer: https://e.com/\r\n"
-        );
+        let hv = &a[a.iter().position(|x| x == "-headers").unwrap() + 1];
+        assert!(hv.contains("Referer: https://e.com/\r\n"), "{hv}");
+        assert!(hv.contains("User-Agent: "), "{hv}");
         assert!(
             a.join(" ")
                 .contains("-c:a libmp3lame -q:a 0 -id3v2_version 3 -write_id3v1 1 -f mp3 o.mp3")

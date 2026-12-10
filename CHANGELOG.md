@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- **dvcore** (`crates/dvcore`), the download engine as a library, shared
+  with the web server and the Android app. The repository is now a Cargo
+  workspace; the `downvid` CLI keeps its commands, flags and output and runs
+  on top of it.
+- A built-in MP4 remuxer, so ffmpeg is no longer needed to join streams:
+  HLS in MPEG-TS (H.264, H.265, AAC, MP3), fMP4 and packed AAC; separate
+  video and audio files; the audio stream into a tagged M4A with its cover.
+  Timestamps that wrap or jump (HLS discontinuities) are stitched. The CLI
+  falls back to it when ffmpeg fails to merge.
+- The Android and web cores' features in Rust: the extraction flow
+  (platforms, URL guard, yt-dlp runner with a process limit and timeout,
+  Instagram, Threads and X extractors, music clips), the job queue (states,
+  persistence, pause, resume, cancel, automatic retries after network
+  errors, long-poll changes), and parsing of a yt-dlp run made elsewhere.
+- One `Limits` struct for every resource bound, cancellation that also
+  kills yt-dlp and ffmpeg, bounded event queues.
+- A downloader benchmark (`cargo run --release -p dvcore --example bench`).
+- CI checks dvcore for Android (aarch64) and runs the remuxer's tests with
+  ffmpeg on Linux.
+
+### Changed
+
+- Parallel downloads balance themselves: a connection that finishes takes
+  over half of the largest range left, a much slower one is reopened, and
+  connections the server refuses (HTTP 429/503/403) are dropped instead of
+  failing the download. Data is written in place with fixed buffers.
+- HLS segments stream to disk instead of passing through memory (only
+  AES-128 segments are decrypted in memory), and ffmpeg reads the video
+  rendition through a pipe instead of a joined copy.
+- Fixed the page scan's JavaScript unescaping of `\u002F`, `\u0026` and
+  `\u003D` in URLs.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
@@ -98,7 +134,8 @@ All notable changes to this project are documented here. The format follows
   checksums, and an install test of each published release with the
   one-line installers.
 
-[Unreleased]: https://github.com/reinanbr/downvid_cli/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/reinanbr/downvid_cli/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/reinanbr/downvid_cli/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/reinanbr/downvid_cli/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/reinanbr/downvid_cli/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/reinanbr/downvid_cli/releases/tag/v0.1.0
