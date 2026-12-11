@@ -296,11 +296,19 @@ impl Ranged<'_> {
             return;
         }
         let r = (n as f64 / el.as_secs_f64()) as u64;
-        let _ = self
-            .rate
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                Some(if old > 0 { (3 * old + r) / 4 } else { r })
-            });
+        // A compare-exchange loop: `fetch_update` is deprecated on newer
+        // toolchains and `try_update` is newer than the crate's MSRV.
+        let mut old = self.rate.load(Ordering::Relaxed);
+        loop {
+            let new = if old > 0 { (3 * old + r) / 4 } else { r };
+            match self
+                .rate
+                .compare_exchange_weak(old, new, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(current) => old = current,
+            }
+        }
     }
 
     /// Downloads every pending range with up to `conns` connections. If the
@@ -381,8 +389,7 @@ impl Ranged<'_> {
 
     fn worker(&self) {
         let mut buf = vec![0u8; self.opts.write_buffer];
-        loop {
-            let Some(p) = self.take() else { break };
+        while let Some(p) = self.take() {
             let r = self.fetch_part(&p, &mut buf);
             p.owned.store(false, Ordering::Relaxed);
             let Err(e) = r else { continue };

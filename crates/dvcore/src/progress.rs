@@ -112,11 +112,18 @@ impl Progress {
 
     /// Takes back bytes counted by an attempt that restarts from zero.
     pub fn sub_bytes(&self, n: u64) {
-        let _ = self
-            .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
-                Some(b.saturating_sub(n))
-            });
+        let mut old = self.bytes.load(Ordering::Relaxed);
+        loop {
+            match self.bytes.compare_exchange_weak(
+                old,
+                old.saturating_sub(n),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => old = current,
+            }
+        }
     }
 
     /// Replaces the byte count (a restarted stream, HLS totals).

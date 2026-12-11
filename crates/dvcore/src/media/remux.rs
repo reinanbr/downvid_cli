@@ -299,7 +299,7 @@ fn mux(
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let Some((k, _)) = next else { break };
         n += 1;
-        if n % 256 == 0 {
+        if n.is_multiple_of(256) {
             cancel.check()?;
         }
         let input = &mut inputs[k];
