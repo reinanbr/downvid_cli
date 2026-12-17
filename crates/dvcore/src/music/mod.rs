@@ -38,9 +38,37 @@ pub struct Meta {
     pub cover_square: bool,
     /// youtube-music | deezer | spotify | itunes | channel
     pub source: String,
+    /// The license the uploader states (e.g. "Creative Commons BY 3.0
+    /// (https://creativecommons.org/licenses/by/3.0/)"), written to the
+    /// copyright tag. Empty when none is stated.
+    pub license: String,
+    /// The page the song came from, written to the comment tag.
+    pub url: String,
 }
 
 impl Meta {
+    /// The tags written into the audio file, in order; empty values left out.
+    /// `copyright` holds the stated license and `comment` the source page, so
+    /// the credit a license asks for travels with the file.
+    pub fn tags(&self) -> Vec<(&'static str, String)> {
+        let mut t = vec![
+            ("title", self.title.clone()),
+            ("artist", self.artist.clone()),
+            ("album", self.album.clone()),
+            ("album_artist", self.album_artist.clone()),
+            ("date", self.year.clone()),
+        ];
+        if self.track > 0 {
+            t.push(("track", self.track.to_string()));
+        }
+        t.push(("copyright", self.license.clone()));
+        if !self.url.is_empty() {
+            t.push(("comment", format!("Source: {}", self.url)));
+        }
+        t.retain(|(_, v)| !v.is_empty());
+        t
+    }
+
     /// "Artist - Title" (or just the title).
     pub fn file_name(&self) -> String {
         if !self.artist.is_empty()
@@ -69,6 +97,8 @@ impl Meta {
         fill(&mut self.year, &b.year);
         fill(&mut self.isrc, &b.isrc);
         fill(&mut self.source, &b.source);
+        fill(&mut self.license, &b.license);
+        fill(&mut self.url, &b.url);
         if self.track == 0 {
             self.track = b.track;
         }
@@ -109,6 +139,10 @@ pub struct Basic {
     /// The link is a music service (YouTube Music, SoundCloud), so "Artist -
     /// Title" in the title is trusted even without a catalog match.
     pub music_context: bool,
+    /// The license stated by the uploader (see [`license_from`]).
+    pub license: String,
+    /// The video's page.
+    pub url: String,
 }
 
 // Noise that video titles add around the song name.
@@ -119,12 +153,78 @@ static TRAIL_NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\s*[-\x{2013}|]\s*(?:official\s*(?:music\s*)?video|lyrics?|audio|videoclipe oficial|clipe oficial)\s*$").unwrap()
 });
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+// Emoji and flags that promo channels put around the names. \p{Emoji} is not
+// used: it includes the digits, '#' and '*'.
+static EMOJI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\x{FE0F}\x{200D}\x{20E3}]")
+        .unwrap()
+});
+// What free-music channels add: "(No Copyright)", "(Royalty Free Music)",
+// "(Music For Videos)", "(For YouTube)"...
+static PROMO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*[\(\[][^\)\]]*\b(?:no copyright|copyright[- ]free|royalty[- ]free|free music|free download|for videos|for youtube|music for videos)\b[^\)\]]*[\)\]]")
+        .unwrap()
+});
+// "Song" by Artist / 'Song' by @Artist: the quoted name is the song.
+static QUOTED_BY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:"|“|”|(?:^|\s)['‘])([^"“”'‘’]+?)(?:"|“|”|['’])\s+by\s+@?([^|\(\[]+?)\s*(?:$|[|\(\[]|\s[-\x{2013}\x{2014}]\s)"#)
+        .unwrap()
+});
 
-/// Removes "(Official Video)", "\[Lyrics\]", "| Audio" and the like.
+/// Removes "(Official Video)", "\[Lyrics\]", "| Audio", "(No Copyright)",
+/// emoji and the like.
 pub fn clean_title(s: &str) -> String {
-    let s = NOISE.replace_all(s, "");
+    let s = EMOJI.replace_all(s, "");
+    let s = NOISE.replace_all(&s, "");
+    let s = PROMO.replace_all(&s, "");
     let s = TRAIL_NOISE.replace_all(&s, "");
     SPACES.replace_all(&s, " ").trim().to_string()
+}
+
+/// `"Song" by Artist` (free-music channels name songs this way), with
+/// straight or curly quotes: Some((artist, song)).
+pub fn quoted_by(s: &str) -> Option<(String, String)> {
+    let c = QUOTED_BY.captures(s)?;
+    let title = c.get(1)?.as_str().trim();
+    let artist = c.get(2)?.as_str().trim();
+    (!title.is_empty() && !artist.is_empty()).then(|| (artist.to_string(), title.to_string()))
+}
+
+// "Artist - Song is under a Creative Commons BY 3.0 license."
+static LICENSE_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)\bis (?:released |licensed )?under (?:a |the )?(.{3,80}?) licen[cs]e\b")
+        .unwrap()
+});
+static CC_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)https?://creativecommons\.org/(?:licenses/([a-z\-]+)/([0-9.]+)|publicdomain/zero/([0-9.]+))/?").unwrap()
+});
+
+/// The license the uploader states for the song: the "… is under a X
+/// license" line of the description, the Creative Commons link in it, or
+/// the site's own license field (YouTube's "Creative Commons Attribution
+/// license (reuse allowed)"). Empty when none is stated.
+pub fn license_from(license_field: &str, description: &str) -> String {
+    let url = CC_URL.find(description).map(|m| m.as_str().to_string());
+    let named = LICENSE_LINE
+        .captures(description)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string());
+    let from_url = CC_URL.captures(description).map(|c| match c.get(1) {
+        Some(kind) => format!(
+            "Creative Commons {} {}",
+            kind.as_str().to_uppercase(),
+            c.get(2).map_or("", |v| v.as_str())
+        ),
+        None => "Creative Commons CC0".to_string(),
+    });
+    let name = named
+        .or(from_url)
+        .or_else(|| (!license_field.trim().is_empty()).then(|| license_field.trim().to_string()));
+    match (name, url) {
+        (Some(n), Some(u)) if n.to_lowercase().contains("creative commons") => format!("{n} ({u})"),
+        (Some(n), _) => n,
+        (None, _) => String::new(),
+    }
 }
 
 /// Splits "Artist - Title" (also with an en dash, an em dash or "|").
@@ -230,8 +330,13 @@ pub fn resolve(b: &Basic, link: Option<&Meta>) -> Meta {
         cover_url: b.thumbnail.clone(),
         cover_square: b.thumb_square,
         source: "channel".into(),
+        license: b.license.clone(),
+        url: b.url.clone(),
         ..Default::default()
     };
+    // `"Song" by Artist` is stated by the uploader, not guessed: it stays
+    // even without a catalog match.
+    let mut stated = false;
     if !b.track.is_empty() && !b.artist.is_empty() {
         m.title = b.track.clone();
         m.artist = b.artist.clone();
@@ -242,14 +347,20 @@ pub fn resolve(b: &Basic, link: Option<&Meta>) -> Meta {
         }
     } else {
         let clean = clean_title(&b.title);
-        match split_artist_title(&clean) {
-            Some((a, t)) => {
-                m.artist = a;
-                m.title = t;
-            }
-            None => {
-                m.title = clean;
-                m.artist = channel.clone();
+        if let Some((a, t)) = quoted_by(&clean) {
+            m.artist = a;
+            m.title = t;
+            stated = true;
+        } else {
+            match split_artist_title(&clean) {
+                Some((a, t)) => {
+                    m.artist = a;
+                    m.title = t;
+                }
+                None => {
+                    m.title = clean;
+                    m.artist = channel.clone();
+                }
             }
         }
     }
@@ -262,9 +373,11 @@ pub fn resolve(b: &Basic, link: Option<&Meta>) -> Meta {
         cover_url: b.thumbnail.clone(),
         cover_square: b.thumb_square,
         source: "channel".into(),
+        license: b.license.clone(),
+        url: b.url.clone(),
         ..Default::default()
     };
-    let guessed = m.source == "channel" && m.title != unsplit.title;
+    let guessed = !stated && m.source == "channel" && m.title != unsplit.title;
     if let Some(l) = link {
         m = l.clone().merge(&m);
     }
@@ -704,6 +817,110 @@ mod tests {
         assert_eq!(clean_title("Song (Remix)"), "Song (Remix)");
         assert_eq!(clean_title("Música - Clipe Oficial"), "Música");
         assert_eq!(clean_title("Song 【Official Video】"), "Song");
+    }
+
+    #[test]
+    fn cleans_free_music_titles() {
+        assert_eq!(
+            clean_title(
+                "\u{2604}\u{FE0F} Free Ambient Music - \"Eden\" by Onycs \u{1F1EB}\u{1F1F7}"
+            ),
+            "Free Ambient Music - \"Eden\" by Onycs"
+        );
+        assert_eq!(
+            clean_title("Dark Ambient Music (No Copyright)"),
+            "Dark Ambient Music"
+        );
+        assert_eq!(
+            clean_title("Space (Royalty Free Music) - \"SPACE\" by Rexlambo"),
+            "Space - \"SPACE\" by Rexlambo"
+        );
+        assert_eq!(
+            clean_title("Movie Trailer Music (Copyright Free)"),
+            "Movie Trailer Music"
+        );
+        // Digits, '#' and '*' are not emoji here.
+        assert_eq!(clean_title("Song #1 * 2"), "Song #1 * 2");
+    }
+
+    #[test]
+    fn finds_quoted_song_by_artist() {
+        let q = |s: &str| quoted_by(&clean_title(s));
+        assert_eq!(
+            q(
+                "\u{1F315} Free Dark Space Music (For Videos) - \"A few jumps away\" by Arthur Vyncke \u{1F1E7}\u{1F1EA}"
+            ),
+            Some(("Arthur Vyncke".into(), "A few jumps away".into()))
+        );
+        assert_eq!(
+            q(
+                "'Dystopia' by Neutrin05 \u{1F1FA}\u{1F1F8} | \u{1F479} Calm Dark Electronic Music (No Copyright)"
+            ),
+            Some(("Neutrin05".into(), "Dystopia".into()))
+        );
+        assert_eq!(
+            q(
+                "\u{1F539} Free Ambient Atmospheric Music - \"Fragments\" by @Nomyn  \u{1F1EB}\u{1F1F7}"
+            ),
+            Some(("Nomyn".into(), "Fragments".into()))
+        );
+        assert_eq!(
+            q(
+                "Synthwave (Royalty Free Music) - \u{201C}TRAVELERS\u{201D} by Devyzed & Ghostrifter"
+            ),
+            Some(("Devyzed & Ghostrifter".into(), "TRAVELERS".into()))
+        );
+        assert_eq!(q("Don't Stop Me Now"), None);
+        assert_eq!(q("Queen - Don't Stop Me Now"), None);
+    }
+
+    #[test]
+    fn reads_the_stated_license() {
+        let d = "License:\nThis song is free to use...\nOnycs - Eden is under a Creative Commons BY 3.0 license.\nhttps://creativecommons.org/licenses/by/3.0/\n";
+        assert_eq!(
+            license_from("", d),
+            "Creative Commons BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+        );
+        assert_eq!(
+            license_from(
+                "",
+                "Nyoko - Flowing Into The Darkness is under a YouTube Free license."
+            ),
+            "YouTube Free"
+        );
+        assert_eq!(
+            license_from(
+                "",
+                "Creative Commons \u{2014} Attribution-NoDerivs 3.0 Unported\nhttps://creativecommons.org/licenses/by-nd/3.0/"
+            ),
+            "Creative Commons BY-ND 3.0 (https://creativecommons.org/licenses/by-nd/3.0/)"
+        );
+        assert_eq!(
+            license_from(
+                "Creative Commons Attribution license (reuse allowed)",
+                "no license here"
+            ),
+            "Creative Commons Attribution license (reuse allowed)"
+        );
+        assert_eq!(license_from("", "just a song"), "");
+    }
+
+    #[test]
+    fn tags_carry_license_and_source() {
+        let m = Meta {
+            title: "Eden".into(),
+            artist: "Onycs".into(),
+            license: "Creative Commons BY 3.0".into(),
+            url: "https://www.youtube.com/watch?v=x".into(),
+            ..Default::default()
+        };
+        let t = m.tags();
+        assert!(t.contains(&("copyright", "Creative Commons BY 3.0".into())));
+        assert!(t.contains(&(
+            "comment",
+            "Source: https://www.youtube.com/watch?v=x".into()
+        )));
+        assert!(!t.iter().any(|(k, _)| *k == "album"));
     }
 
     #[test]

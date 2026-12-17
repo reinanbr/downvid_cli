@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+### Added
+
+- **MP3 (or M4A) tracks from a YouTube playlist**: a link to a playlist page
+  (`youtube.com/playlist?list=…`, also on YouTube Music) downloads every
+  entry without `--playlist`, e.g.
+  `downvid --audio-format mp3 https://www.youtube.com/playlist?list=…`.
+  A `watch?v=…&list=…` link is still the one video unless `--playlist`.
+- `--items 1,3,5-8`: only these entries of a playlist (implies `--playlist`).
+- Running the same playlist again resumes it: an entry whose file is already
+  in the folder is skipped ("Already saved") instead of saved again as
+  "Name (2)", and the summary says how many were already there.
+- The license an uploader states in the description ("… is under a Creative
+  Commons BY 3.0 license", a creativecommons.org link, or YouTube's own
+  Creative Commons field) is shown before the download and written into the
+  file's `copyright` tag, with the source page in the `comment` tag (MP3,
+  and M4A from both ffmpeg and the built-in remuxer). `music::license_from`
+  and `Meta::tags` in dvcore.
+
+### Changed
+
+- Song names from free-music channels: `"Eden" by Onycs 🇫🇷` becomes
+  "Onycs - Eden" (straight or curly quotes, `by @Artist`), and emoji, flags
+  and promo notes such as "(No Copyright)", "(Royalty Free Music)" or
+  "(Music For Videos)" are removed from titles. Before, the channel was the
+  artist and the whole video title the song.
+
 ## [0.4.1] - 2026-12-11
 
 ### Fixed

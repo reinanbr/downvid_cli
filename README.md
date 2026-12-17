@@ -131,7 +131,8 @@ downvid "Look at this https://youtu.be/aqz-KE-bpKQ?si=x !"    # any text with a 
 | `downvid --audio-format mp3 URL` | MP3 320 kbps (`mp3-v0`: V0, ~245 kbps, smaller) |
 | `downvid --video URL` | Video, also for a music link |
 | `downvid -l URL` | Lists every option with its size, then `downvid -p N URL` picks one |
-| `downvid --playlist URL` | Every entry of a playlist, album or channel |
+| `downvid --audio-format mp3 https://www.youtube.com/playlist?list=…` | Every track of a playlist as MP3 (a playlist link needs no flag; `--playlist` also takes albums, channels and `watch?v=…&list=…` links) |
+| `downvid --audio-format mp3 --items 1,3,5-8 PLAYLIST` | Only these entries of the playlist. Running a playlist again skips the entries already saved |
 | `downvid -i links.txt` | Every link in a file (one per line, `#` comments); `-i -` reads standard input |
 | `downvid music -s "song or artist"` | Searches YouTube Music, lists the songs and downloads the ones you pick into the current folder ([below](#search-youtube-music)) |
 
@@ -249,15 +250,22 @@ yt-dlp now.
   compatibility, VP9/AV1 above — always saved as **MP4**; separate
   video/audio streams and HLS are copied without re-encoding.
 - **Audio only**: original M4A (no conversion) or MP3 320/V0 with title,
-  artist, album, year, track number and an embedded square cover.
+  artist, album, year, track number and an embedded square cover. Titles from
+  free-music channels (`"Song" by Artist 🇫🇷 (No Copyright)`) become
+  "Artist - Song".
 - **Fast, resumable downloads**: up to 16 parallel connections per file
   (`-c`, default 8), retries that resume from the exact byte, and resume
   across runs.
 - **HLS**: parallel segments, AES-128 decryption, byte-range segments, fMP4
   init sections, separate audio renditions.
-- **Batch**: several links, `--playlist`, links from a file or standard
-  input; each item is numbered (`[2/5]`) and a summary says how many were
-  saved or failed.
+- **Batch**: several links, playlists (`--items` picks entries; a second run
+  skips what is already saved), links from a file or standard input; each
+  item is numbered (`[2/5]`) and a summary says how many were saved or
+  failed.
+- **Licenses travel with the file**: the license stated in the video's
+  description (e.g. Creative Commons BY 3.0, as on free-music channels) goes
+  into the `copyright` tag and the source link into `comment`, so the credit
+  is at hand when you use the song.
 - **Readable output**: colors that separate titles, details, progress,
   warnings and errors on any terminal theme, and plain text for pipes and
   scripts (`--color`, `NO_COLOR`).

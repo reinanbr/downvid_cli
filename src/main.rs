@@ -71,6 +71,11 @@ album, year and a square cover. Unfinished downloads wait in DownVid's cache fol
 to your files. No link? `downvid music -s \"song or artist\"` searches YouTube Music and \
 downloads the songs you pick (one, or several such as 1,3,6) into the current folder.
 
+Playlist links (youtube.com/playlist?list=…, also on YouTube Music) download every entry; \
+--items picks some of them (1,3,5-8). Entries already saved are skipped, so running the same \
+playlist again resumes it. The license stated in a video's description (e.g. Creative Commons \
+BY 3.0) is written into the file's copyright tag, with the source link in the comment tag.
+
 Use DownVid only with content that is your own, public, or that you are authorized to download, \
 respecting each platform's terms of service and copyright.";
 
@@ -79,7 +84,9 @@ const EXAMPLES: &[&str] = &[
     "downvid -q 720 https://www.youtube.com/watch?v=aqz-KE-bpKQ",
     "downvid -a --audio-format mp3 https://youtu.be/aqz-KE-bpKQ",
     "downvid -l https://x.com/user/status/123",
-    "downvid --playlist https://www.youtube.com/playlist?list=...",
+    "downvid --audio-format mp3 https://www.youtube.com/playlist?list=...",
+    "downvid --audio-format mp3 --items 1,3,5-8 https://www.youtube.com/playlist?list=...",
+    "downvid --playlist https://www.youtube.com/watch?v=...&list=...",
     "downvid music -s \"bank account instrumental\"",
 ];
 
@@ -137,9 +144,21 @@ struct Cli {
     #[arg(short = 'O', long, value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// Download every entry of a playlist/album/channel link.
+    /// Download every entry of a playlist/album/channel link (links to a
+    /// playlist page, such as youtube.com/playlist?list=…, do it without
+    /// this flag).
     #[arg(long)]
     playlist: bool,
+
+    /// Only these entries of a playlist: one number, or several such as
+    /// 1,3,6 (ranges too: 2-5). Implies --playlist.
+    #[arg(long, value_name = "N")]
+    items: Option<String>,
+
+    /// Set while downloading the entries of a playlist: an entry whose file
+    /// already exists is skipped instead of saved again as "Name (2)".
+    #[arg(skip)]
+    in_playlist: bool,
 
     /// Parallel connections per download (1–16).
     #[arg(short, long, global = true, default_value_t = DEFAULT_CONNECTIONS, value_name = "N",
@@ -415,6 +434,7 @@ fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode
     dl.pick = None;
     dl.list = false;
     dl.playlist = false;
+    dl.items = None;
 
     let total = picks.len();
     let mut failed = 0;
@@ -425,7 +445,7 @@ fn music_search(cli: &Cli, m: &MusicArgs, opts: &ToolOptions) -> Result<ExitCode
         }
         let res = link::parse(&track.url())
             .ok_or_else(|| anyhow!("invalid track link"))
-            .and_then(|l| process(&dl, opts, &l));
+            .and_then(|l| process(&dl, opts, &l).map(|_| ()));
         if let Err(e) = res {
             failed += 1;
             ui::error(format_args!("{e:#}"));
@@ -632,7 +652,7 @@ fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
     if inputs.is_empty() {
         bail!("no link given (try: downvid --help)");
     }
-    if cli.output.is_some() && (inputs.len() > 1 || cli.playlist) {
+    if cli.output.is_some() && (inputs.len() > 1 || cli.playlist || cli.items.is_some()) {
         bail!("--output takes one link; use --output-dir for several");
     }
 
@@ -644,10 +664,11 @@ fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
         let res = link::parse(text)
             .ok_or_else(|| anyhow!("no link found in \"{text}\""))
             .and_then(|l| {
-                if cli.playlist && !l.is_music_service() {
+                let whole = cli.playlist || cli.items.is_some() || l.is_playlist_page();
+                if whole && !l.is_music_service() {
                     run_playlist(cli, opts, &l)
                 } else {
-                    process(cli, opts, &l)
+                    process(cli, opts, &l).map(|_| ())
                 }
             });
         if let Err(e) = res {
@@ -665,8 +686,12 @@ fn run(cli: &Cli, opts: &ToolOptions) -> Result<ExitCode> {
     })
 }
 
-/// Lists a playlist's entries (flat, fast) and downloads each one.
+/// Lists a playlist's entries (flat, fast) and downloads each one (or the
+/// ones --items picks), skipping entries whose file is already there.
 fn run_playlist(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
+    if cli.output.is_some() {
+        bail!("--output takes one file; use --output-dir for a playlist");
+    }
     let yt = tools::ytdlp(opts, needs_js(l))?;
     let sp = ui::spinner(
         format!("Reading the playlist ({})…", l.source_label()),
@@ -696,37 +721,70 @@ fn run_playlist(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
         })
         .unwrap_or_default();
     if entries.is_empty() {
-        return process(cli, opts, l);
+        if cli.items.is_some() || l.is_playlist_page() {
+            bail!("No entries found in this playlist.");
+        }
+        return process(cli, opts, l).map(|_| ());
     }
+    let picks: Vec<usize> = match &cli.items {
+        Some(t) => parse_selection(t, entries.len()).map_err(|e| anyhow!("--items: {e}"))?,
+        None => (1..=entries.len()).collect(),
+    };
     let title = v["title"].as_str().unwrap_or("Playlist");
     if !cli.quiet {
+        let count = if picks.len() == entries.len() {
+            format!("· {} entries", entries.len())
+        } else {
+            format!("· {} of {} entries", picks.len(), entries.len())
+        };
         eprintln!(
             "{} {} {}\n",
             ERR.accent("≡"),
             ERR.bold(title),
-            ERR.dim(format!("· {} entries", entries.len()))
+            ERR.dim(count)
         );
     }
-    let mut failed = 0;
-    for (i, u) in entries.iter().enumerate() {
+    let mut each = cli.clone();
+    each.in_playlist = true;
+    let (mut failed, mut skipped) = (0, 0);
+    for (i, &n) in picks.iter().enumerate() {
+        let u = &entries[n - 1];
         if !cli.quiet {
-            batch_item(i, entries.len(), u);
+            batch_item(i, picks.len(), &format!("{n}. {u}"));
         }
         let Some(el) = link::parse(u) else { continue };
-        if let Err(e) = process(cli, opts, &el) {
-            failed += 1;
-            ui::error(format_args!("{e:#}"));
+        match process(&each, opts, &el) {
+            Ok(true) => {}
+            Ok(false) => skipped += 1,
+            Err(e) => {
+                failed += 1;
+                ui::error(format_args!("{e:#}"));
+            }
         }
     }
+    let total = picks.len();
+    let skipped_note = if skipped > 0 {
+        format!(" ({skipped} already there)")
+    } else {
+        String::new()
+    };
     if failed > 0 {
         eprintln!();
-        bail!("{failed} of {} playlist entries failed", entries.len());
+        bail!("{failed} of {total} playlist entries failed{skipped_note}");
     }
     if !cli.quiet {
         eprintln!(
             "\n{} {}",
             ERR.ok("✓"),
-            ERR.bold(format!("{} playlist entries saved", entries.len()))
+            ERR.bold(format!(
+                "{} playlist {} saved{skipped_note}",
+                total - skipped,
+                if total - skipped == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                }
+            ))
         );
     }
     Ok(())
@@ -902,7 +960,9 @@ fn music_link(cli: &Cli, yt: &YtDlp, l: &SharedLink) -> Result<Source> {
     res
 }
 
-fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
+/// Downloads one link. Ok(false): a playlist entry whose file was already
+/// there (nothing downloaded).
+fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<bool> {
     let audio = cli.audio || cli.audio_format.is_some() || (l.prefers_audio() && !cli.video);
     let source = extract(cli, opts, l)?;
 
@@ -968,7 +1028,7 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
                 size_cell(o, 10)
             );
         }
-        return Ok(());
+        return Ok(true);
     }
 
     let opt = choose(&options, cli, audio)?;
@@ -1018,6 +1078,18 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
                 Some(m) => names::sanitize(&m.file_name()),
                 None => names::sanitize(&title),
             };
+            // A playlist run again resumes: the entries saved before stay.
+            let same = dir.join(format!("{name}.{}", opt.ext()));
+            if cli.in_playlist && same.exists() {
+                if !cli.quiet {
+                    eprintln!(
+                        "{} {}",
+                        ERR.dim("• Already saved:"),
+                        ERR.bold(same.display())
+                    );
+                }
+                return Ok(false);
+            }
             names::unique_path(&dir, &name, opt.ext())
         }
     };
@@ -1061,7 +1133,7 @@ fn process(cli: &Cli, opts: &ToolOptions, l: &SharedLink) -> Result<()> {
             ERR.dim(format!("({})", human_bytes(size)))
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// An option's size, right-aligned in `w` columns: exact sizes plain,
@@ -1117,6 +1189,9 @@ fn print_header(l: &SharedLink, opt: &DlOption, title: &str, meta: Option<&Meta>
                 "  {}",
                 ERR.dim(format!("{} (tags: {})", tags.join(" · "), m.source))
             );
+        }
+        if !m.license.is_empty() {
+            eprintln!("  {}", ERR.dim(format!("License: {}", m.license)));
         }
     }
 }
@@ -1349,16 +1424,7 @@ fn run_audio(
     } else {
         src.to_string_lossy().into_owned()
     };
-    let mut tags = vec![
-        ("title", meta.title.clone()),
-        ("artist", meta.artist.clone()),
-        ("album", meta.album.clone()),
-        ("album_artist", meta.album_artist.clone()),
-        ("date", meta.year.clone()),
-    ];
-    if meta.track > 0 {
-        tags.push(("track", meta.track.to_string()));
-    }
+    let tags = meta.tags();
     let spec = AudioSpec {
         format: o.audio_format.unwrap_or(AudioFormat::M4a),
         quality: o.audio_quality.unwrap_or(AudioQuality::Copy),

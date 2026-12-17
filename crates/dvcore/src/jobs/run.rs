@@ -329,17 +329,7 @@ fn run_audio(
                 Some(b) => fs::write(&cover_path, b).ok().map(|()| cover_path.clone()),
                 None => None,
             };
-            let mut tags: Vec<(&'static str, String)> = vec![
-                ("title", meta.title.clone()),
-                ("artist", meta.artist.clone()),
-                ("album", meta.album.clone()),
-                ("album_artist", meta.album_artist.clone()),
-                ("date", meta.year.clone()),
-            ];
-            if meta.track > 0 {
-                tags.push(("track", meta.track.to_string()));
-            }
-            tags.retain(|(_, v)| !v.is_empty());
+            let tags = meta.tags();
             let spec = AudioSpec {
                 format,
                 quality,
@@ -367,6 +357,12 @@ fn run_audio(
                 album_artist: meta.album_artist.clone(),
                 date: meta.year.clone(),
                 track: meta.track,
+                copyright: meta.license.clone(),
+                comment: if meta.url.is_empty() {
+                    String::new()
+                } else {
+                    format!("Source: {}", meta.url)
+                },
                 cover,
             };
             media::remux_audio(&src, &req.out_path, Some(tags), cancel)

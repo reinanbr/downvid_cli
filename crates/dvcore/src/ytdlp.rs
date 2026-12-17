@@ -113,6 +113,14 @@ pub struct Info {
     /// Every thumbnail (square ones are album covers).
     #[serde(deserialize_with = "nullable")]
     pub thumbnails: Vec<Thumbnail>,
+    /// The uploader's description (free-music channels state the song's
+    /// license there).
+    #[serde(deserialize_with = "nullable")]
+    pub description: String,
+    /// The site's license field (YouTube: "Creative Commons Attribution
+    /// license (reuse allowed)").
+    #[serde(deserialize_with = "nullable")]
+    pub license: String,
 }
 
 /// A thumbnail of an [`Info`].
@@ -530,6 +538,8 @@ pub fn music_basic(info: &Info, music_context: bool) -> Basic {
         duration: info.duration,
         thumbnail: info.thumbnail.clone(),
         music_context,
+        license: crate::music::license_from(&info.license, &info.description),
+        url: info.webpage_url.clone(),
         ..Default::default()
     };
     b.artist = if !info.artist.is_empty() {

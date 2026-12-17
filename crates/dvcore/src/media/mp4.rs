@@ -173,6 +173,10 @@ pub struct Tags {
     pub date: String,
     /// Track number (0 = none).
     pub track: u32,
+    /// Copyright (the license the uploader states).
+    pub copyright: String,
+    /// Comment (the source page).
+    pub comment: String,
     /// Cover image (JPEG or PNG bytes).
     pub cover: Option<Vec<u8>>,
 }
@@ -582,6 +586,8 @@ fn build_udta(t: &Tags) -> Vec<u8> {
         (b"\xA9alb", &t.album),
         (b"aART", &t.album_artist),
         (b"\xA9day", &t.date),
+        (b"cprt", &t.copyright),
+        (b"\xA9cmt", &t.comment),
     ] {
         if !v.is_empty() {
             item(&mut ilst, k, 1, v.as_bytes());

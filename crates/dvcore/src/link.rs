@@ -124,6 +124,18 @@ impl SharedLink {
             || self.host == "music.youtube.com"
     }
 
+    /// A link to a whole playlist (youtube.com/playlist?list=…, also on
+    /// YouTube Music), not to one video of it: downloading it means every
+    /// entry. A watch?v=…&list=… link is still the one video.
+    pub fn is_playlist_page(&self) -> bool {
+        static PLAYLIST: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^https?://[^/]+/(?:playlist|browse/VL[\w-]+)(?:[/?#]|$)").unwrap()
+        });
+        self.platform == Platform::YouTube
+            && PLAYLIST.is_match(&self.url)
+            && (self.url.contains("list=") || self.url.contains("/browse/VL"))
+    }
+
     /// What the output shows as the source.
     pub fn source_label(&self) -> String {
         if self.host == "music.youtube.com" {
@@ -207,6 +219,22 @@ pub fn detect(host: &str) -> Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_pages() {
+        let p = |u: &str| parse(u).unwrap().is_playlist_page();
+        assert!(p(
+            "https://youtube.com/playlist?list=PLfP6i5T0-DkLrHqanmCrOs28G-WDHgZzN"
+        ));
+        assert!(p(
+            "https://music.youtube.com/playlist?list=OLAK5uy_abc&si=x"
+        ));
+        assert!(p("https://www.youtube.com/playlist?list=PL1"));
+        assert!(!p("https://www.youtube.com/watch?v=abc&list=PL1"));
+        assert!(!p("https://youtu.be/abc?list=PL1"));
+        assert!(!p("https://example.com/playlist?list=PL1"));
+        assert!(!p("https://www.youtube.com/playlist"));
+    }
 
     #[test]
     fn finds_url_in_text() {
